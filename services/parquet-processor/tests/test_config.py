@@ -12,6 +12,7 @@ def test_defaults_match_spec():
     assert cfg.compression == "snappy"
     assert cfg.schema_version == 1
     assert cfg.stale_batch_minutes == 30
+    assert cfg.control_port == 8083
     assert cfg.processing_directory == "/collector-data/processing"
     assert cfg.processed_directory == "/collector-data/processed"
     assert cfg.failed_directory == "/collector-data/failed"
@@ -30,6 +31,7 @@ def test_env_vars_are_honoured():
         "PARQUET_COMPRESSION": "gzip",
         "PARQUET_SCHEMA_VERSION": "2",
         "PARQUET_STALE_BATCH_MINUTES": "5",
+        "PARQUET_PROCESSOR_CONTROL_PORT": "9090",
         "PROCESSING_DIRECTORY": "/tmp/processing",
         "PROCESSED_DIRECTORY": "/tmp/processed",
         "FAILED_DIRECTORY": "/tmp/failed",
@@ -46,6 +48,7 @@ def test_env_vars_are_honoured():
     assert cfg.compression == "gzip"
     assert cfg.schema_version == 2
     assert cfg.stale_batch_minutes == 5
+    assert cfg.control_port == 9090
     assert cfg.processing_directory == "/tmp/processing"
     assert cfg.processed_directory == "/tmp/processed"
     assert cfg.failed_directory == "/tmp/failed"

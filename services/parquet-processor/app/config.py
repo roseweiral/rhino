@@ -25,6 +25,8 @@ class Config:
     schema_version: int
     stale_batch_minutes: int
 
+    control_port: int
+
     postgres_db: str
     postgres_user: str
     postgres_password: str
@@ -58,6 +60,7 @@ class Config:
             "compression": self.compression,
             "schema_version": self.schema_version,
             "stale_batch_minutes": self.stale_batch_minutes,
+            "control_port": self.control_port,
             "postgres_db": self.postgres_db,
             "postgres_user": self.postgres_user,
             "postgres_host": self.postgres_host,
@@ -93,6 +96,7 @@ def from_env(env=None) -> Config:
         compression=env.get("PARQUET_COMPRESSION", "snappy"),
         schema_version=int(env.get("PARQUET_SCHEMA_VERSION", 1)),
         stale_batch_minutes=int(env.get("PARQUET_STALE_BATCH_MINUTES", 30)),
+        control_port=int(env.get("PARQUET_PROCESSOR_CONTROL_PORT", 8083)),
         postgres_db=env.get("POSTGRES_DB", "event_processor"),
         postgres_user=env.get("POSTGRES_USER", "event_processor"),
         postgres_password=env.get("POSTGRES_PASSWORD", "change-me"),

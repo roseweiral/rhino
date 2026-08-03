@@ -5,8 +5,19 @@ services:
     container_name: rhino-file-intake
     env_file:
       - .env
+    ports:
+      - "${FILE_INTAKE_CONTROL_PORT:-8081}:8081"
     volumes:
       - rhino_data:/data
+    depends_on:
+      database:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8081/health', timeout=2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
     restart: unless-stopped
 
   database:
@@ -31,6 +42,8 @@ services:
     container_name: rhino-collector
     env_file:
       - .env
+    ports:
+      - "${COLLECTOR_CONTROL_PORT:-8082}:8082"
     volumes:
       - type: volume
         source: rhino_data
@@ -41,6 +54,14 @@ services:
     depends_on:
       database:
         condition: service_healthy
+      file-intake:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8082/health', timeout=2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
     restart: unless-stopped
 
   data-store:
@@ -49,8 +70,16 @@ services:
     container_name: rhino-data-store
     env_file:
       - .env
+    ports:
+      - "${DATA_STORE_CONTROL_PORT:-8084}:8084"
     volumes:
       - data_store:/data-store
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8084/health', timeout=2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
     restart: unless-stopped
 
   parquet-processor:
@@ -59,12 +88,20 @@ services:
     container_name: rhino-parquet-processor
     env_file:
       - .env
+    ports:
+      - "${PARQUET_PROCESSOR_CONTROL_PORT:-8083}:8083"
     volumes:
       - collector_data:/collector-data
       - data_store:/data-store
     depends_on:
       database:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8083/health', timeout=2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
     restart: unless-stopped
 
   frontend:

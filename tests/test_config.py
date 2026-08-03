@@ -14,6 +14,11 @@ def test_defaults_match_spec():
     assert cfg.max_files_per_interval == 10
     assert cfg.min_rows_per_file == 0
     assert cfg.max_rows_per_file == 10000
+    assert cfg.control_port == 8081
+    assert cfg.postgres_db == "event_processor"
+    assert cfg.postgres_user == "event_processor"
+    assert cfg.postgres_host == "database"
+    assert cfg.postgres_port == 5432
 
 
 def test_env_vars_are_honoured():
@@ -29,6 +34,8 @@ def test_env_vars_are_honoured():
         "MIN_ROWS_PER_FILE": "10",
         "MAX_ROWS_PER_FILE": "20",
         "LOG_LEVEL": "debug",
+        "FILE_INTAKE_CONTROL_PORT": "9091",
+        "POSTGRES_HOST": "custom-db-host",
     }
 
     cfg = config_module.from_env(env=env)
@@ -44,3 +51,5 @@ def test_env_vars_are_honoured():
     assert cfg.min_rows_per_file == 10
     assert cfg.max_rows_per_file == 20
     assert cfg.log_level == "DEBUG"
+    assert cfg.control_port == 9091
+    assert cfg.postgres_host == "custom-db-host"

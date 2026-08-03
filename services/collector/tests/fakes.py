@@ -12,6 +12,8 @@ class FakeFileRepository:
     def __init__(self):
         self._rows = {}
         self._next_id = 1
+        self._service_control = {}
+        self.ping_result = True
 
     def insert_identified_file(self, filename, size_bytes, identified_on) -> bool:
         if filename in self._rows:
@@ -59,3 +61,17 @@ class FakeFileRepository:
     @property
     def rows(self):
         return dict(self._rows)
+
+    # -- health / service control --------------------------------------------------------
+
+    def ping(self) -> bool:
+        return self.ping_result
+
+    def ensure_service_control_row(self, service_name, default_state="running"):
+        self._service_control.setdefault(service_name, default_state)
+
+    def get_desired_state(self, service_name) -> str:
+        return self._service_control.get(service_name, "running")
+
+    def set_desired_state(self, service_name, desired_state) -> None:
+        self._service_control[service_name] = desired_state

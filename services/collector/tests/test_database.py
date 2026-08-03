@@ -22,6 +22,7 @@ def make_config(**overrides):
         postgres_host="host",
         postgres_port=5432,
         db_connect_retry_interval_seconds=1,
+        control_port=8082,
     )
     defaults.update(overrides)
     return config_module.Config(**defaults)

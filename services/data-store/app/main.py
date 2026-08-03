@@ -5,7 +5,11 @@ import sys
 import time
 import uuid
 
+from app import control_server
+
 logger = logging.getLogger("data-store")
+
+SERVICE_NAME = "data-store"
 
 _shutdown_requested = False
 
@@ -53,6 +57,14 @@ def validate_writable(directory: str) -> None:
     os.remove(probe_path)
 
 
+def is_writable(directory: str) -> bool:
+    try:
+        validate_writable(directory)
+        return True
+    except OSError:
+        return False
+
+
 def main() -> None:
     log_level = os.environ.get("LOG_LEVEL", "INFO").upper()
     setup_logging(log_level)
@@ -71,6 +83,19 @@ def main() -> None:
 
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
+
+    control_port = int(os.environ.get("DATA_STORE_CONTROL_PORT", 8084))
+    control_server.start_server(
+        host="0.0.0.0",
+        port=control_port,
+        service_name=SERVICE_NAME,
+        health_check_fn=lambda: {
+            "process": True,
+            "working_writable": is_writable(working),
+            "parquet_writable": is_writable(parquet),
+            "failed_writable": is_writable(failed),
+        },
+    )
 
     while _should_continue():
         _interruptible_sleep(5)

@@ -7,4 +7,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app/ ./app/
 
+EXPOSE 8083
+
 CMD ["python", "-u", "-m", "app.main"]

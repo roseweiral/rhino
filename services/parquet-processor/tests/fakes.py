@@ -21,6 +21,8 @@ class FakeParquetRepository:
         self._next_batch_pk = 1
         self._next_source_pk = 1
         self._next_output_pk = 1
+        self._service_control = {}
+        self.ping_result = True
 
     # -- test setup helpers ---------------------------------------------------------------
 
@@ -192,3 +194,17 @@ class FakeParquetRepository:
 
     def list_outputs_for_batch(self, batch_db_id):
         return sorted((o for o in self._outputs.values() if o.parquet_batch_id == batch_db_id), key=lambda o: o.id)
+
+    # -- health / service control --------------------------------------------------------
+
+    def ping(self) -> bool:
+        return self.ping_result
+
+    def ensure_service_control_row(self, service_name, default_state="running"):
+        self._service_control.setdefault(service_name, default_state)
+
+    def get_desired_state(self, service_name) -> str:
+        return self._service_control.get(service_name, "running")
+
+    def set_desired_state(self, service_name, desired_state) -> None:
+        self._service_control[service_name] = desired_state

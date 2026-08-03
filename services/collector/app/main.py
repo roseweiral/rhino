@@ -2,13 +2,17 @@ import logging
 import os
 import signal
 import sys
+import threading
 import time
 
 from app import config as config_module
+from app import control_server
 from app import database
 from app.collector import Collector
 
 logger = logging.getLogger("collector")
+
+SERVICE_NAME = "collector"
 
 _shutdown_requested = False
 
@@ -68,12 +72,28 @@ def main() -> None:
 
     repository = database.PostgresFileRepository(connection)
 
+    repository.ensure_service_control_row(SERVICE_NAME)
+    running_event = threading.Event()
+    if repository.get_desired_state(SERVICE_NAME) == "running":
+        running_event.set()
+    logger.info("worker_initial_state service=%s running=%s", SERVICE_NAME, running_event.is_set())
+
+    control_server.start_server(
+        host="0.0.0.0",
+        port=cfg.control_port,
+        service_name=SERVICE_NAME,
+        health_check_fn=lambda: {"process": True, "database": repository.ping()},
+        running_event=running_event,
+        repository=repository,
+    )
+
     collector = Collector(cfg, repository)
 
     logger.info("Collector Service ready. Starting poll loop.")
 
     while _should_continue():
-        collector.poll_once()
+        if running_event.is_set():
+            collector.poll_once()
         _interruptible_sleep(cfg.poll_interval_seconds)
 
     logger.info("Collector Service stopping...")

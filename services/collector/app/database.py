@@ -120,3 +120,37 @@ class PostgresFileRepository:
                 "UPDATE ingested_files SET deleted_from_archive_at = %s WHERE filename = %s",
                 (when, filename),
             )
+
+    # -- health / service control --------------------------------------------------------
+
+    def ping(self) -> bool:
+        try:
+            with self._connection.cursor() as cursor:
+                cursor.execute("SELECT 1")
+                cursor.fetchone()
+            return True
+        except psycopg2.Error:
+            return False
+
+    def ensure_service_control_row(self, service_name: str, default_state: str = "running") -> None:
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO service_control (service_name, desired_state) VALUES (%s, %s) "
+                "ON CONFLICT (service_name) DO NOTHING",
+                (service_name, default_state),
+            )
+
+    def get_desired_state(self, service_name: str) -> str:
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT desired_state FROM service_control WHERE service_name = %s", (service_name,)
+            )
+            row = cursor.fetchone()
+            return row[0] if row else "running"
+
+    def set_desired_state(self, service_name: str, desired_state: str) -> None:
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE service_control SET desired_state = %s, updated_at = NOW() WHERE service_name = %s",
+                (desired_state, service_name),
+            )

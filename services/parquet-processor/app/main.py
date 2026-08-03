@@ -2,12 +2,15 @@ import logging
 import os
 import signal
 import sys
+import threading
 import time
 
-from app import batch_formation, batch_processor, database, discovery, recovery
+from app import batch_formation, batch_processor, control_server, database, discovery, recovery
 from app import config as config_module
 
 logger = logging.getLogger("parquet-processor")
+
+SERVICE_NAME = "parquet-processor"
 
 _shutdown_requested = False
 
@@ -101,11 +104,27 @@ def main() -> None:
     repository = database.ParquetRepository(connection)
     logger.info("database_connection_established")
 
+    repository.ensure_service_control_row(SERVICE_NAME)
+    running_event = threading.Event()
+    if repository.get_desired_state(SERVICE_NAME) == "running":
+        running_event.set()
+    logger.info("worker_initial_state service=%s running=%s", SERVICE_NAME, running_event.is_set())
+
+    control_server.start_server(
+        host="0.0.0.0",
+        port=cfg.control_port,
+        service_name=SERVICE_NAME,
+        health_check_fn=lambda: {"process": True, "database": repository.ping()},
+        running_event=running_event,
+        repository=repository,
+    )
+
     logger.info("Parquet Processor Service ready. Starting poll loop.")
 
     while _should_continue():
         try:
-            poll_once(cfg, repository)
+            if running_event.is_set():
+                poll_once(cfg, repository)
         except Exception:
             logger.exception("poll_cycle_error")
         _interruptible_sleep(cfg.poll_interval_seconds)

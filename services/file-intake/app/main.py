@@ -2,12 +2,17 @@ import logging
 import os
 import signal
 import sys
+import threading
 import time
 
 from app import config as config_module
+from app import control_server
+from app import database
 from app import generator
 
 logger = logging.getLogger("file-intake")
+
+SERVICE_NAME = "file-intake"
 
 _shutdown_requested = False
 
@@ -67,16 +72,42 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 
+    try:
+        connection = database.connect_with_retry(cfg, should_continue=_should_continue)
+    except RuntimeError:
+        logger.info("Shutdown requested during database connection retry. Exiting.")
+        return
+
+    repository = database.ControlRepository(connection)
+    logger.info("database_connection_established")
+
+    repository.ensure_service_control_row(SERVICE_NAME)
+    running_event = threading.Event()
+    if repository.get_desired_state(SERVICE_NAME) == "running":
+        running_event.set()
+    logger.info("worker_initial_state service=%s running=%s", SERVICE_NAME, running_event.is_set())
+
+    control_server.start_server(
+        host="0.0.0.0",
+        port=cfg.control_port,
+        service_name=SERVICE_NAME,
+        health_check_fn=lambda: {"process": True, "database": repository.ping()},
+        running_event=running_event,
+        repository=repository,
+    )
+
     logger.info("File Intake Service ready. Starting generator loop.")
 
     while _should_continue():
         interval_start = time.monotonic()
-        generator.run_interval(cfg)
+        if running_event.is_set():
+            generator.run_interval(cfg)
         elapsed = time.monotonic() - interval_start
         sleep_for = max(0.0, cfg.generation_interval_seconds - elapsed)
         _interruptible_sleep(sleep_for)
 
     logger.info("File Intake Service stopping...")
+    connection.close()
 
 
 if __name__ == "__main__":

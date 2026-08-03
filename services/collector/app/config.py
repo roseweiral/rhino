@@ -17,6 +17,8 @@ class Config:
     stability_wait_seconds: int
     retention_hours: float
 
+    control_port: int
+
     postgres_db: str
     postgres_user: str
     postgres_password: str
@@ -43,6 +45,7 @@ class Config:
             "poll_interval_seconds": self.poll_interval_seconds,
             "stability_wait_seconds": self.stability_wait_seconds,
             "retention_hours": self.retention_hours,
+            "control_port": self.control_port,
             "postgres_db": self.postgres_db,
             "postgres_user": self.postgres_user,
             "postgres_host": self.postgres_host,
@@ -72,6 +75,7 @@ def from_env(env=None) -> Config:
         poll_interval_seconds=int(env.get("COLLECTOR_POLL_INTERVAL_SECONDS", 5)),
         stability_wait_seconds=int(env.get("FILE_STABILITY_WAIT_SECONDS", 60)),
         retention_hours=float(env.get("PROCESSED_RETENTION_HOURS", 4)),
+        control_port=int(env.get("COLLECTOR_CONTROL_PORT", 8082)),
         postgres_db=env.get("POSTGRES_DB", "event_processor"),
         postgres_user=env.get("POSTGRES_USER", "event_processor"),
         postgres_password=env.get("POSTGRES_PASSWORD", "change-me"),

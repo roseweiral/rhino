@@ -1,9 +1,10 @@
 # Rhino Logging
 
 Rhino Logging is an event processing pipeline, built up as a set of
-independent Docker Compose services, with a React frontend. There is still
-no backend query API — the frontend does not talk to any service yet, and
-that's a later task.
+independent Docker Compose services, with a React frontend that shows each
+service's live health and can start/stop the three worker services. There
+is still no query API for the event data itself, no auth, and no
+navigation beyond the single dashboard page — those are later tasks.
 
 ## Services
 
@@ -14,16 +15,19 @@ that's a later task.
 | `database`          | PostgreSQL. Tracks every file the collector has identified, and all batch processing metadata. | official `postgres` image + [`database/init/`](database/init/) |
 | `parquet-processor` | Batches many extracted CSVs together and converts them into partitioned Parquet output.       | [`services/parquet-processor/`](services/parquet-processor/) |
 | `data-store`        | Owns the persistent volume the Parquet dataset lives on. No API yet — just storage.           | [`services/data-store/`](services/data-store/) |
-| `frontend`          | The Rhino Logging React dashboard. Static landing page only — no backend calls yet.           | [`services/frontend/`](services/frontend/) |
+| `frontend`          | The Rhino Logging React dashboard: live health polling + start/stop.  | [`services/frontend/`](services/frontend/) |
 
 Each service is a self-contained package under its own `services/<name>/`
 directory — its own `Dockerfile` and, for the Python services, its own
 `requirements.txt`, `app/` package, and `tests/`. Nothing is shared between
-them at the code level; they only share data through Docker volumes, and
-coordinate through the `database` service. `frontend` doesn't share
-anything with the others yet — it's not wired to the database or to any
-other container's API. If you're looking for a particular container's
-logic, that container's directory is the only place to look.
+them at the code level; they only share data through Docker volumes and
+Postgres. `frontend` is the one exception to "no shared code" being
+relevant to it at all — it holds no business logic of its own, only a thin
+HTTP client polling each backend service's own health/control endpoints
+(the same pattern every backend service exposes, `control_server.py`,
+duplicated per service rather than shared, same as everywhere else in this
+project). If you're looking for a particular container's logic, that
+container's directory is the only place to look.
 
 ```
 rhino/
@@ -37,13 +41,17 @@ rhino/
 │       ├── 001_create_ingested_files.sql          # Runs once, on first postgres startup
 │       ├── 002_add_lifecycle_tracking_columns.sql # ingested_files: uncompressed_at etc.
 │       ├── 003_create_parquet_processing_tables.sql # parquet_batches / _sources / _outputs
-│       └── 004_add_parquet_completed_at.sql       # ingested_files: parquet_completed_at
+│       ├── 004_add_parquet_completed_at.sql       # ingested_files: parquet_completed_at
+│       └── 005_create_service_control.sql         # Durable start/stop state per service
 ├── services/
 │   ├── file-intake/
 │   │   ├── Dockerfile
+│   │   ├── requirements.txt        # psycopg2-binary (added for service_control only)
 │   │   └── app/
 │   │       ├── main.py             # Entrypoint: logging, dirs, signal handling, main loop
 │   │       ├── config.py           # Env var parsing / defaults
+│   │       ├── database.py         # Retry-aware connect() + minimal ControlRepository
+│   │       ├── control_server.py   # GET /health, /status, POST /start, /stop
 │   │       ├── generator.py        # CSV -> tgz -> validate -> atomic move workflow
 │   │       └── fake_data.py        # Realistic random event data
 │   ├── collector/
@@ -53,6 +61,7 @@ rhino/
 │   │   │   ├── main.py             # Entrypoint: logging, dirs, signal handling, poll loop
 │   │   │   ├── config.py           # Env var parsing / defaults
 │   │   │   ├── database.py         # Retry-aware connect() + PostgresFileRepository
+│   │   │   ├── control_server.py   # GET /health (incl. live SELECT 1), /status, POST /start, /stop
 │   │   │   ├── models.py           # IngestedFile / CandidateState / ArchiveValidationResult
 │   │   │   ├── collector.py        # identify -> stability -> copy -> extract -> move state machine
 │   │   │   ├── archive.py          # Safe tgz validation + extraction (no path traversal)
@@ -64,11 +73,17 @@ rhino/
 │   │       ├── test_archive.py
 │   │       ├── test_retention.py
 │   │       ├── test_collector.py
-│   │       └── test_database.py
+│   │       ├── test_database.py
+│   │       └── test_control_server.py
 │   ├── data-store/
 │   │   ├── Dockerfile
-│   │   └── app/
-│   │       └── main.py             # Creates dirs, validates writable, logs ready, waits
+│   │   ├── app/
+│   │   │   ├── main.py             # Creates dirs, validates writable, logs ready, waits
+│   │   │   └── control_server.py   # GET /health only -- no worker loop to control
+│   │   └── tests/
+│   │       ├── conftest.py
+│   │       ├── test_main.py
+│   │       └── test_control_server.py
 │   ├── parquet-processor/
 │   │   ├── Dockerfile
 │   │   ├── requirements.txt        # psycopg2-binary, pyarrow
@@ -76,6 +91,7 @@ rhino/
 │   │   │   ├── main.py             # Entrypoint: logging, dirs, signal handling, poll loop
 │   │   │   ├── config.py           # Env var parsing / defaults
 │   │   │   ├── database.py         # Retry-aware connect() + ParquetRepository
+│   │   │   ├── control_server.py   # GET /health (incl. live SELECT 1), /status, POST /start, /stop
 │   │   │   ├── models.py           # CsvCandidate / BatchDecision / ParquetBatch(Source|Output)
 │   │   │   ├── discovery.py        # Finds unclaimed CSVs, exact row counts
 │   │   │   ├── batch_formation.py  # Applies the 4 batch-trigger rules
@@ -100,7 +116,8 @@ rhino/
 │   │       ├── test_lineage.py
 │   │       ├── test_parquet_writer.py
 │   │       ├── test_batch_processor.py
-│   │       └── test_recovery.py
+│   │       ├── test_recovery.py
+│   │       └── test_control_server.py
 │   └── frontend/
 │       ├── Dockerfile
 │       ├── package.json
@@ -110,23 +127,35 @@ rhino/
 │       ├── index.html
 │       └── src/
 │           ├── main.tsx
-│           ├── App.tsx                 # Top-level layout: header + intro + status cards
+│           ├── App.tsx                 # Wires up 5 StatusCards to live polling + control
 │           ├── App.css
 │           ├── App.test.tsx
+│           ├── config.ts               # HEALTH_POLL_INTERVAL_MS, per-service ports
 │           ├── vite-env.d.ts
 │           ├── assets/
 │           │   └── rhino.jpg           # Mascot image (see Rhino graphic, below)
 │           ├── components/
 │           │   ├── Header.tsx
 │           │   ├── RhinoGraphic.tsx
-│           │   └── StatusCard.tsx
+│           │   ├── StatusCard.tsx      # Status text, Worker: Running/Stopped, Start/Stop buttons
+│           │   └── StatusCard.test.tsx
+│           ├── hooks/
+│           │   ├── useService.ts       # Polls /health every 15s; start()/stop() + re-poll
+│           │   └── useService.test.ts
+│           ├── lib/
+│           │   ├── api.ts              # fetchHealth / postControl / buildServiceBaseUrl
+│           │   ├── api.test.ts
+│           │   ├── deriveDatabaseState.ts  # "Database" card <- collector's own health check
+│           │   └── deriveDatabaseState.test.ts
 │           └── test/
 │               └── setup.ts
 └── tests/                          # file-intake's tests
     ├── conftest.py
     ├── test_config.py
     ├── test_fake_data.py
-    └── test_generator.py
+    ├── test_generator.py
+    ├── test_database.py
+    └── test_control_server.py
 ```
 
 ## Starting the environment
@@ -141,11 +170,14 @@ Or in the background:
 docker compose up --build -d
 ```
 
-This starts all six containers. `collector` and `parquet-processor` both
-wait for `database`'s healthcheck before starting
-(`depends_on: condition: service_healthy`); `frontend` has no `depends_on`
-at all and starts immediately — it's a static page today, with nothing to
-wait on.
+This starts all six containers. `file-intake`, `collector`, and
+`parquet-processor` all wait for `database`'s healthcheck before starting
+(`depends_on: condition: service_healthy`) — `file-intake` picked up this
+dependency in this stage too, now that it needs Postgres for
+`service_control`. `data-store` and `frontend` have no `depends_on` at
+all: `data-store` doesn't touch Postgres, and the dashboard page always
+renders even if every backend service is still starting — individual
+cards just show `Not connected` until their poll succeeds.
 
 Open the dashboard at [http://localhost:5173](http://localhost:5173) (or
 whatever `FRONTEND_PORT` you've configured).
@@ -256,6 +288,20 @@ hierarchy.
 | `MAX_FILES_PER_INTERVAL`        | `10`                        | Maximum files generated per interval          |
 | `MIN_ROWS_PER_FILE`             | `0`                         | Minimum data rows per CSV                     |
 | `MAX_ROWS_PER_FILE`             | `10000`                     | Maximum data rows per CSV                     |
+| `FILE_INTAKE_CONTROL_PORT`      | `8081`                      | Port for `GET /health`, `GET /status`, `POST /start`/`/stop` |
+| `POSTGRES_*`, `DB_CONNECT_RETRY_INTERVAL_SECONDS` | — (shared with collector) | Connection used solely for `service_control` (see frontend docs) |
+
+## Health and worker control
+
+file-intake now holds a Postgres connection — its first, added purely to
+support the frontend's live dashboard (see the [frontend](#frontend)
+section). `GET /health` reports process liveness and a live database ping;
+`GET /status` reports whether the generation loop is currently active;
+`POST /start`/`POST /stop` toggle it and persist the choice to
+`service_control` so it survives a restart. Stopping the worker pauses
+`generator.run_interval()` entirely — no new files are generated until
+started again — while the container itself keeps running and stays
+responsive to health checks.
 
 ## Watching logs
 
@@ -336,6 +382,19 @@ volume: subpath: archive`) — read-write. The collector never sees
 `file-intake`'s `generator-working/`, `landing/`, or `logs/` directories at
 all, and the mount is writable only because retention now needs to delete
 from `archive/` once a file is safely extracted.
+
+**Startup-ordering caveat this creates:** a subpath mount requires the
+subpath to already exist inside the volume — on a brand-new, empty
+`rhino_data` volume (e.g. right after `docker compose down -v`), nothing
+has created `archive/` yet until `file-intake` runs its own
+`ensure_directories()`. So `collector` also has
+`depends_on: file-intake: condition: service_healthy` (on top of
+`database`) — not because it needs anything from file-intake at runtime,
+but purely so Compose delays creating collector's container (and
+therefore attempting this mount) until file-intake's healthcheck confirms
+it has already created that directory. Without this, `docker compose up
+--build` can fail outright the very first time it's run against a fresh
+volume.
 
 A file's journey: `archive/<file>.tgz` (source) →
 `incoming/<file>.tgz.partial` → `incoming/<file>.tgz` (atomic rename) →
@@ -510,6 +569,7 @@ ALTER TABLE ingested_files
 | `POSTGRES_PASSWORD`                  | `change-me`          | Database password (set via `.env`, never hard-coded)   |
 | `POSTGRES_HOST`                      | `database`           | Postgres hostname (the compose service name)           |
 | `POSTGRES_PORT`                      | `5432`               | Postgres port                                           |
+| `COLLECTOR_CONTROL_PORT`             | `8082`               | Port for `GET /health`, `GET /status`, `POST /start`/`/stop` |
 
 ## Database connection behaviour
 
@@ -519,6 +579,17 @@ ready yet. Docker Compose also gates this with a healthcheck:
 `collector` has `depends_on: database: condition: service_healthy`, so it
 won't even start until `pg_isready` succeeds inside the `database`
 container.
+
+## Health and worker control
+
+`GET /health` reports process liveness and a live `SELECT 1` against
+Postgres — this is also what the frontend's "Database" card reads (see the
+[frontend](#frontend) section); there's no separate database-facing
+endpoint anywhere. `GET /status` reports whether `poll_once()` is
+currently active; `POST /start`/`POST /stop` toggle it and persist the
+choice to `service_control`. Stopping the worker pauses identification,
+stability checks, copying, extraction, and retention all together — the
+whole poll cycle — until started again.
 
 ## Watching collector logs
 
@@ -603,6 +674,15 @@ On startup it creates all three directories if missing, writes and deletes
 a probe file in each to confirm they're actually writable, logs
 `data_store_ready`, and then just waits — handling `SIGTERM`/`SIGINT`
 cleanly like every other service here.
+
+## Health check
+
+`GET /health` on `DATA_STORE_CONTROL_PORT` (default `8084`) re-runs the
+same write-and-delete probe against all three directories live and reports
+`working_writable`/`parquet_writable`/`failed_writable`. There's no
+`/status` or `/start`/`/stop` — data-store has no worker loop, so nothing
+to pause. It's the only backend service the frontend polls that never
+talks to Postgres at all.
 
 ```bash
 docker compose logs -f data-store
@@ -910,6 +990,18 @@ sizing, above, and `app/batch_processor.py`'s `CHUNK_SIZE`.
 | `PARQUET_SCHEMA_VERSION`              | `1`                                 | Written into every row and `parquet_batches`       |
 | `PARQUET_STALE_BATCH_MINUTES`         | `30`                                | Age before an unfinished batch is recovered/rolled back |
 | `POSTGRES_*`, `DB_CONNECT_RETRY_INTERVAL_SECONDS` | — (shared with collector)  | Same connection-retry behaviour as collector       |
+| `PARQUET_PROCESSOR_CONTROL_PORT`      | `8083`                              | Port for `GET /health`, `GET /status`, `POST /start`/`/stop` |
+
+## Health and worker control
+
+Same pattern as collector: `GET /health` includes a live Postgres ping,
+`GET /status` reports whether the poll loop (recovery scan + batch
+discovery/formation/processing) is active, and `POST /start`/`POST /stop`
+toggle it and persist to `service_control`. Stopping mid-batch never
+happens mid-flight — `poll_once()` is only skipped *between* cycles, the
+same way `PARQUET_STALE_BATCH_MINUTES` recovery already works safely (see
+Restart recovery, above) — so a stop always lands between a completed
+batch and the next one starting, never in the middle of one.
 
 ## Watching logs
 
@@ -986,10 +1078,10 @@ its own top-level `app` package.
 # frontend
 
 The Rhino Logging dashboard — a React + TypeScript + Vite single-page app.
-This stage is deliberately minimal: it establishes the visual identity and
-proves the container runs inside the existing Compose environment. It does
-not call any backend service, query PostgreSQL, or show real status —
-**every service card is a static placeholder.**
+It polls every backend container's health every 15 seconds and can start
+or stop the three services that have a worker loop, directly from the UI.
+It still does not query PostgreSQL itself, run any business logic, or
+implement auth/navigation/search — those remain separate, later tasks.
 
 ## Product name
 
@@ -1021,16 +1113,50 @@ logging mascot/i })`).
 
 A single page: `Header` (mascot + `h1` product name + tagline) above
 `main`, which holds an intro paragraph and a responsive grid of five
-`StatusCard`s — one per existing platform service, each honestly reading
-`Status: Not connected`. The grid (`grid-template-columns: repeat(auto-fit,
-minmax(220px, 1fr))`) collapses to a single column on narrow viewports
-without a media query; a small breakpoint at 480px adjusts header/page
-padding for mobile. Styling is one plain CSS file (`App.css`, no CSS
-Modules needed at this size) using CSS custom properties for a neutral
-cream background, rounded cards with a hairline border and a restrained
-shadow, and one consistent accent colour (a warm amber, `--color-accent`)
-used only for the card top-border accent — never as body text, to keep
-contrast comfortably within WCAG AA.
+`StatusCard`s — one per platform service. The grid
+(`grid-template-columns: repeat(auto-fit, minmax(220px, 1fr))`) collapses
+to a single column on narrow viewports without a media query; a small
+breakpoint at 480px adjusts header/page padding for mobile. Styling is one
+plain CSS file (`App.css`, no CSS Modules needed at this size) using CSS
+custom properties for a neutral cream background, rounded cards with a
+hairline border and a restrained shadow, and one consistent accent colour
+(a warm amber, `--color-accent`) used for the card top-border accent and
+the Start/Stop button outline.
+
+## Live status and worker control
+
+Every card polls its own service's `GET /health` every 15 seconds
+(`HEALTH_POLL_INTERVAL_MS` in `src/config.ts`) via the `useService` hook
+(`src/hooks/useService.ts`), and shows one of: `Checking...` (before the
+first poll resolves), `Healthy` / `Unhealthy` (a resolved response), or
+`Not connected` (the request itself failed — service down, wrong port,
+CORS blocked, etc.).
+
+- **File Intake, Collector, Parquet Processor** — the three services with
+  an actual worker loop. Their cards also show `Worker: Running` /
+  `Worker: Stopped` and have **Start**/**Stop** buttons that `POST` to
+  that service's own `/start` or `/stop`. Clicking a button immediately
+  re-polls that service rather than waiting for the next scheduled tick,
+  so the card updates right away.
+- **Data Store** — health only. It has no worker loop to pause, so no
+  buttons.
+- **Database** — the frontend never talks to Postgres directly (it can't;
+  browsers don't speak the wire protocol, and even server-side this project
+  keeps direct DB access inside each Python service's own code). This card
+  is *derived* from Collector's own `/health` response, which already runs
+  a live `SELECT 1` as one of its checks (`src/lib/deriveDatabaseState.ts`)
+  — so there's no separate `/health` call or port for "Database" at all.
+
+Backend side: each of the three controllable services persists its
+start/stop state to a new `service_control` table in Postgres
+(`service_name` primary key, `desired_state` of `running`/`stopped`,
+created by [`database/init/005_create_service_control.sql`](database/init/005_create_service_control.sql))
+— `POST /start` or `/stop` updates both an in-process flag (so the change
+takes effect on the very next poll of that service's own loop) and that
+row, so a stop made from the UI survives a container restart rather than
+silently resetting to "running". `file-intake` gained its first-ever
+Postgres connection purely
+to support this — it has no other reason to talk to the database.
 
 ## Accessibility
 
@@ -1038,22 +1164,39 @@ contrast comfortably within WCAG AA.
   per status card name — a real heading hierarchy, not styled `div`s.
 - The mascot has an accessible name via `alt` text (see above).
 - `header`, `main`, `section` are real semantic landmarks.
-- No interactive controls exist yet, so there's nothing that isn't already
-  keyboard-reachable by default.
+- Start/Stop are native `<button>` elements, keyboard-reachable and
+  operable by default, with a visible `:focus-visible` outline and
+  `disabled` (not just visually dimmed) while an action is in flight or
+  already in that state.
+- Status colour (`data-tone` on the status text) is never the only signal
+  — the word itself (`Healthy` / `Unhealthy` / `Not connected` /
+  `Checking...`) always carries the meaning too.
 - Verified at narrow widths via the CSS grid's natural single-column
   collapse (see Layout, above).
 
 ## Configuration
 
-| Variable         | Default          | Description                                      |
-|--------------------|--------------------|-----------------------------------------------------|
-| `FRONTEND_PORT`   | `5173`             | Host port the Vite dev server is published on       |
-| `VITE_APP_NAME`   | `Rhino Logging`    | Product name shown in the header (fallback applies if unset) |
+| Variable                    | Default          | Description                                      |
+|--------------------------------|--------------------|-----------------------------------------------------|
+| `FRONTEND_PORT`              | `5173`             | Host port the Vite dev server is published on       |
+| `VITE_APP_NAME`              | `Rhino Logging`    | Product name shown in the header (fallback applies if unset) |
+| `VITE_FILE_INTAKE_PORT`      | `8081`             | Port the browser polls for file-intake's health/control |
+| `VITE_COLLECTOR_PORT`        | `8082`             | Port the browser polls for collector's health/control |
+| `VITE_PARQUET_PROCESSOR_PORT`| `8083`             | Port the browser polls for parquet-processor's health/control |
+| `VITE_DATA_STORE_PORT`       | `8084`             | Port the browser polls for data-store's health       |
 
 The Vite dev server binds `0.0.0.0` (`vite --host 0.0.0.0`, also set in
 `vite.config.ts`) so it's reachable from outside the container, and does
-not `depends_on` any other service — the static page has nothing to wait
-on.
+not `depends_on` any other service — the page always renders even if every
+backend service is down; individual cards just show `Not connected`.
+
+Each backend service's health/control port is requested from
+`window.location.hostname` at the port above (`buildServiceBaseUrl` in
+`src/lib/api.ts`), not a hardcoded `localhost` — so the dashboard still
+works if it's opened via something other than `localhost` (e.g. a LAN IP).
+Every backend service responds with permissive CORS
+(`Access-Control-Allow-Origin: *`) specifically so the browser can call
+them directly from the page served on a different port.
 
 ## Health check
 
@@ -1074,11 +1217,25 @@ docker compose logs -f frontend
 
 ## Running the tests
 
-Tests use Vitest + React Testing Library (`src/App.test.tsx`), covering:
-render success, the `Rhino Logging` `h1`, the supporting description, the
-accessible mascot graphic, all five service cards present, every card
-reading `Not connected`, the `VITE_APP_NAME` fallback (and override)
-behaviour, and that no `fetch` call happens on initial render.
+Tests use Vitest + React Testing Library, split across:
+
+- `src/App.test.tsx` — render success, the `Rhino Logging` `h1`, the
+  supporting description, the accessible mascot graphic, all five service
+  cards present, live `Healthy` status once polling resolves (and
+  `Not connected` for every card when every service is unreachable), only
+  the three controllable services show Start/Stop, the Database card is
+  derived from collector's own check, the `VITE_APP_NAME` fallback
+  (and override) behaviour, and that a Stop click `POST`s to the right
+  service's `/stop`.
+- `src/hooks/useService.test.ts` — polls on mount, polls again after
+  `HEALTH_POLL_INTERVAL_MS` elapses (fake timers), reports `error` on a
+  failed request, and `start()` posts then immediately re-polls.
+- `src/components/StatusCard.test.tsx` — each status/tone rendering,
+  buttons present only when `controllable`, both buttons disabled while
+  `actionPending`.
+- `src/lib/api.test.ts` and `src/lib/deriveDatabaseState.test.ts` — the
+  fetch wrapper's 200/503/error handling and the Database-from-collector
+  derivation logic in isolation.
 
 Run everything inside a container — no local Node install required:
 

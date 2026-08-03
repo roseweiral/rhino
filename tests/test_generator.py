@@ -29,6 +29,13 @@ def make_config(tmp_path, **overrides):
         max_files_per_interval=1,
         min_rows_per_file=0,
         max_rows_per_file=10000,
+        control_port=8081,
+        postgres_db="db",
+        postgres_user="user",
+        postgres_password="pw",
+        postgres_host="host",
+        postgres_port=5432,
+        db_connect_retry_interval_seconds=5,
     )
     defaults.update(overrides)
     return config_module.Config(**defaults)

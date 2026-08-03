@@ -4,4 +4,6 @@ WORKDIR /app
 
 COPY app/ ./app/
 
+EXPOSE 8084
+
 CMD ["python", "-u", "-m", "app.main"]

@@ -16,6 +16,15 @@ class Config:
     min_rows_per_file: int
     max_rows_per_file: int
 
+    control_port: int
+
+    postgres_db: str
+    postgres_user: str
+    postgres_password: str
+    postgres_host: str
+    postgres_port: int
+    db_connect_retry_interval_seconds: int
+
     @property
     def required_directories(self):
         return (
@@ -38,6 +47,11 @@ class Config:
             "max_files_per_interval": self.max_files_per_interval,
             "min_rows_per_file": self.min_rows_per_file,
             "max_rows_per_file": self.max_rows_per_file,
+            "control_port": self.control_port,
+            "postgres_db": self.postgres_db,
+            "postgres_user": self.postgres_user,
+            "postgres_host": self.postgres_host,
+            "postgres_port": self.postgres_port,
         }
 
 
@@ -60,4 +74,11 @@ def from_env(env=None) -> Config:
         max_files_per_interval=int(env.get("MAX_FILES_PER_INTERVAL", 10)),
         min_rows_per_file=int(env.get("MIN_ROWS_PER_FILE", 0)),
         max_rows_per_file=int(env.get("MAX_ROWS_PER_FILE", 10000)),
+        control_port=int(env.get("FILE_INTAKE_CONTROL_PORT", 8081)),
+        postgres_db=env.get("POSTGRES_DB", "event_processor"),
+        postgres_user=env.get("POSTGRES_USER", "event_processor"),
+        postgres_password=env.get("POSTGRES_PASSWORD", "change-me"),
+        postgres_host=env.get("POSTGRES_HOST", "database"),
+        postgres_port=int(env.get("POSTGRES_PORT", 5432)),
+        db_connect_retry_interval_seconds=int(env.get("DB_CONNECT_RETRY_INTERVAL_SECONDS", 5)),
     )
