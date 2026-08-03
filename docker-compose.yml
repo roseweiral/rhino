@@ -1,0 +1,78 @@
+services:
+  file-intake:
+    build:
+      context: ./services/file-intake
+    container_name: rhino-file-intake
+    env_file:
+      - .env
+    volumes:
+      - rhino_data:/data
+    restart: unless-stopped
+
+  database:
+    image: postgres:16-alpine
+    container_name: rhino-database
+    env_file:
+      - .env
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./database/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  collector:
+    build:
+      context: ./services/collector
+    container_name: rhino-collector
+    env_file:
+      - .env
+    volumes:
+      - type: volume
+        source: rhino_data
+        target: /data/archive
+        volume:
+          subpath: archive
+      - collector_data:/collector-data
+    depends_on:
+      database:
+        condition: service_healthy
+    restart: unless-stopped
+
+  data-store:
+    build:
+      context: ./services/data-store
+    container_name: rhino-data-store
+    env_file:
+      - .env
+    volumes:
+      - data_store:/data-store
+    restart: unless-stopped
+
+  parquet-processor:
+    build:
+      context: ./services/parquet-processor
+    container_name: rhino-parquet-processor
+    env_file:
+      - .env
+    volumes:
+      - collector_data:/collector-data
+      - data_store:/data-store
+    depends_on:
+      database:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  rhino_data:
+    name: rhino_data
+  collector_data:
+    name: collector_data
+  postgres_data:
+    name: postgres_data
+  data_store:
+    name: data_store

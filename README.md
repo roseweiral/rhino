@@ -1,0 +1,952 @@
+# Rhino
+
+Rhino is an event processing pipeline, built up as a set of independent
+Docker Compose services. There is still no query API or web interface —
+that's a later task.
+
+## Services
+
+| Container          | Purpose                                                                                     | Code |
+|---------------------|-----------------------------------------------------------------------------------------------|------|
+| `file-intake`       | Generates synthetic database-audit event files and publishes them as `.tgz` archives.        | [`services/file-intake/`](services/file-intake/) |
+| `collector`         | Watches for those `.tgz` archives, waits for them to stop growing, copies and extracts them.  | [`services/collector/`](services/collector/) |
+| `database`          | PostgreSQL. Tracks every file the collector has identified, and all batch processing metadata. | official `postgres` image + [`database/init/`](database/init/) |
+| `parquet-processor` | Batches many extracted CSVs together and converts them into partitioned Parquet output.       | [`services/parquet-processor/`](services/parquet-processor/) |
+| `data-store`        | Owns the persistent volume the Parquet dataset lives on. No API yet — just storage.           | [`services/data-store/`](services/data-store/) |
+
+Each service is a self-contained Python package under its own
+`services/<name>/` directory — its own `Dockerfile`, `requirements.txt`,
+`app/` package, and `tests/`. Nothing is shared between them at the code
+level; they only share data through Docker volumes, and coordinate through
+the `database` service. If you're looking for a particular container's
+logic, that container's directory is the only place to look.
+
+```
+rhino/
+├── docker-compose.yml
+├── .env
+├── .gitignore
+├── requirements-dev.txt            # Test-only deps for file-intake's tests/
+├── README.md
+├── database/
+│   └── init/
+│       ├── 001_create_ingested_files.sql          # Runs once, on first postgres startup
+│       ├── 002_add_lifecycle_tracking_columns.sql # ingested_files: uncompressed_at etc.
+│       ├── 003_create_parquet_processing_tables.sql # parquet_batches / _sources / _outputs
+│       └── 004_add_parquet_completed_at.sql       # ingested_files: parquet_completed_at
+├── services/
+│   ├── file-intake/
+│   │   ├── Dockerfile
+│   │   └── app/
+│   │       ├── main.py             # Entrypoint: logging, dirs, signal handling, main loop
+│   │       ├── config.py           # Env var parsing / defaults
+│   │       ├── generator.py        # CSV -> tgz -> validate -> atomic move workflow
+│   │       └── fake_data.py        # Realistic random event data
+│   ├── collector/
+│   │   ├── Dockerfile
+│   │   ├── requirements.txt        # psycopg2-binary
+│   │   ├── app/
+│   │   │   ├── main.py             # Entrypoint: logging, dirs, signal handling, poll loop
+│   │   │   ├── config.py           # Env var parsing / defaults
+│   │   │   ├── database.py         # Retry-aware connect() + PostgresFileRepository
+│   │   │   ├── models.py           # IngestedFile / CandidateState / ArchiveValidationResult
+│   │   │   ├── collector.py        # identify -> stability -> copy -> extract -> move state machine
+│   │   │   ├── archive.py          # Safe tgz validation + extraction (no path traversal)
+│   │   │   └── retention.py        # Deletes old archive/ sources and processed/ directories
+│   │   └── tests/
+│   │       ├── conftest.py
+│   │       ├── fakes.py            # In-memory repository stand-in used by tests
+│   │       ├── test_config.py
+│   │       ├── test_archive.py
+│   │       ├── test_retention.py
+│   │       ├── test_collector.py
+│   │       └── test_database.py
+│   ├── data-store/
+│   │   ├── Dockerfile
+│   │   └── app/
+│   │       └── main.py             # Creates dirs, validates writable, logs ready, waits
+│   └── parquet-processor/
+│       ├── Dockerfile
+│       ├── requirements.txt        # psycopg2-binary, pyarrow
+│       ├── app/
+│       │   ├── main.py             # Entrypoint: logging, dirs, signal handling, poll loop
+│       │   ├── config.py           # Env var parsing / defaults
+│       │   ├── database.py         # Retry-aware connect() + ParquetRepository
+│       │   ├── models.py           # CsvCandidate / BatchDecision / ParquetBatch(Source|Output)
+│       │   ├── discovery.py        # Finds unclaimed CSVs, exact row counts
+│       │   ├── batch_formation.py  # Applies the 4 batch-trigger rules
+│       │   ├── input_schema.py     # Source CSV header/row validation
+│       │   ├── classification.py   # sql_verb -> is_read/is_write/is_ddl/is_privilege_change
+│       │   ├── fingerprint.py      # sql_fingerprint normalization + hash
+│       │   ├── lineage.py          # Deterministic event_id
+│       │   ├── row_transform.py    # Input row -> full Parquet output row
+│       │   ├── parquet_schema.py   # PyArrow schema + row group size
+│       │   ├── parquet_writer.py   # Streaming per-partition writer, size-targeted rollover
+│       │   ├── batch_processor.py  # The Safe Output Workflow + rollback
+│       │   └── recovery.py         # Startup/periodic stale-batch rollback
+│       └── tests/
+│           ├── conftest.py
+│           ├── fakes.py            # In-memory repository stand-in used by tests
+│           ├── test_config.py
+│           ├── test_discovery.py
+│           ├── test_batch_formation.py
+│           ├── test_input_schema.py
+│           ├── test_classification.py
+│           ├── test_fingerprint.py
+│           ├── test_lineage.py
+│           ├── test_parquet_writer.py
+│           ├── test_batch_processor.py
+│           └── test_recovery.py
+└── tests/                          # file-intake's tests
+    ├── conftest.py
+    ├── test_config.py
+    ├── test_fake_data.py
+    └── test_generator.py
+```
+
+## Starting the environment
+
+```bash
+docker compose up --build
+```
+
+Or in the background:
+
+```bash
+docker compose up --build -d
+```
+
+This starts all five containers. `collector` and `parquet-processor` both
+wait for `database`'s healthcheck before starting
+(`depends_on: condition: service_healthy`).
+
+Stop everything with:
+
+```bash
+docker compose down
+```
+
+Containers handle `SIGTERM`/`SIGINT` cleanly — `file-intake` finishes or
+safely quarantines the file it's writing, `collector` finishes its current
+poll cycle before exiting, and `parquet-processor` finishes (or safely
+rolls back) the batch it's working on. `docker compose down` keeps all
+volumes (event data, collector data, Postgres data, the Parquet dataset).
+To also remove them:
+
+```bash
+docker compose down -v
+```
+
+---
+
+# file-intake
+
+Invents realistic-looking database audit events, writes them as CSV,
+compresses each CSV into a `.tgz` archive, and — once the archive is
+verified complete — atomically publishes it into `archive/`. It simulates
+an upstream system dropping event files for the collector to pick up.
+
+## Directory layout
+
+Storage is a named Docker volume, `rhino_data`, mounted into the container
+at `/data` (configurable via `DATA_ROOT`). Four subdirectories are created
+on container startup:
+
+| Path                      | Purpose                                                                     |
+|----------------------------|------------------------------------------------------------------------------|
+| `/data/generator-working`  | Scratch space. CSV and `.tgz` files are created and validated here first.   |
+| `/data/landing`            | Reserved for a future task. Not written to by the generator.                |
+| `/data/archive`            | Where the generator publishes completed, validated `.tgz` files — the directory the `collector` service monitors. |
+| `/data/logs`               | Log files generated by the service.                                        |
+
+**Design decision — why `.tgz` files land in `archive/`, not `landing/`:**
+`archive/` was defined as "files will be written here, we are pretending
+this is another system" — that's exactly what the generator is: a stand-in
+for an external system. `landing/` is kept in the directory structure (and
+created on startup) for a possible future intake point, but nothing writes
+to it yet.
+
+## File creation workflow
+
+For every file, the generator:
+
+1. Writes the CSV entirely inside `generator-working/`, flushes, and `fsync`s it.
+2. Builds a `.tgz` archive of that CSV, also inside `generator-working/`.
+3. Opens the `.tgz` and confirms it contains exactly the expected CSV member.
+4. Only if validation passes: atomically moves (`os.replace`) the `.tgz` into `archive/`, then deletes the temporary CSV.
+5. If anything fails: logs the error, renames the leftover file(s) with a `.failed` suffix so they stay in `generator-working/` for investigation, and moves on to the next file rather than stopping the service.
+
+Because `generator-working/` and `archive/` are subdirectories of the same
+`rhino_data` volume mount, the move is a same-filesystem rename — atomic,
+and never exposes a partially written file to anything watching `archive/`.
+
+## CSV schema
+
+Each CSV has this exact header, in this order:
+
+```
+date_time,server_ip,server_host_name,ip_address,client_ip,client_host_name,
+server_type,source_program,database_name,service_name,db_user_name,os_user,
+uid_chain,sql_verb,object_name,full_sql
+```
+
+- `date_time` — ISO 8601 UTC with microseconds, e.g. `2026-08-03T13:42:18.123456Z`. Timestamps within a file are spread across the previous few minutes.
+- `server_type` — one of `PostgreSQL`, `Oracle`, `SQL Server`, `MySQL`, `MariaDB`, `DB2`.
+- `source_program` — one of `psql`, `JDBC`, `ODBC`, `SQLPlus`, `DBeaver`, `PowerBI`, `Python`, `Java Application`, `.NET Application`.
+- `sql_verb` — one of `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `ALTER`, `DROP`, `GRANT`, `REVOKE`, `TRUNCATE`, `MERGE`, `CALL`.
+- `full_sql` — generated to match the row's `sql_verb` and `object_name`.
+- Every file has between 0 and 10,000 data rows (configurable); a 0-row file still contains the header.
+
+Rows are written with Python's `csv` module, so commas, quotes, and other
+special characters in `full_sql` are quoted correctly.
+
+## File naming
+
+```
+events_<YYYYMMDDTHHMMSS>_<microseconds>_<uuid8>.csv
+events_<YYYYMMDDTHHMMSS>_<microseconds>_<uuid8>.tgz
+```
+
+e.g. `events_20260803T134218_123456_a82f19c4.tgz`, containing exactly
+`events_20260803T134218_123456_a82f19c4.csv` with no extra directory
+hierarchy.
+
+## Configuration
+
+| Variable                       | Default                    | Description                                  |
+|----------------------------------|-----------------------------|------------------------------------------------|
+| `LOG_LEVEL`                     | `INFO`                      | Python logging level                          |
+| `DATA_ROOT`                     | `/data`                     | Root path inside the container for storage    |
+| `GENERATOR_WORKING_DIRECTORY`   | `/data/generator-working`   | Scratch directory for in-progress files       |
+| `LANDING_DIRECTORY`             | `/data/landing`             | Reserved for a future intake task             |
+| `ARCHIVE_DIRECTORY`             | `/data/archive`             | Where completed, validated `.tgz` files go    |
+| `LOGS_DIRECTORY`                | `/data/logs`                | Log output directory                          |
+| `GENERATION_INTERVAL_SECONDS`   | `60`                        | Seconds between generation intervals          |
+| `MIN_FILES_PER_INTERVAL`        | `1`                         | Minimum files generated per interval          |
+| `MAX_FILES_PER_INTERVAL`        | `10`                        | Maximum files generated per interval          |
+| `MIN_ROWS_PER_FILE`             | `0`                         | Minimum data rows per CSV                     |
+| `MAX_ROWS_PER_FILE`             | `10000`                     | Maximum data rows per CSV                     |
+
+## Watching logs
+
+Logs are written to stdout (the primary mechanism) and also mirrored to
+`/data/logs/file-intake.log` inside the volume:
+
+```bash
+docker compose logs -f file-intake
+```
+
+Each completed file logs a structured line, e.g.:
+
+```
+2026-08-03T13:42:18Z INFO event_file_created filename=events_20260803T134218_123456_a82f19c4.tgz rows=4821 size_bytes=938214 archive_path=/data/archive/events_20260803T134218_123456_a82f19c4.tgz duration_ms=842
+```
+
+## Inspecting generated archives
+
+```bash
+docker compose exec file-intake sh -c 'find /data/archive -type f -name "*.tgz"'
+docker compose exec file-intake tar -tzf /data/archive/<example-file>.tgz
+docker compose cp file-intake:/data/archive/<example-file>.tgz .
+tar -tzf <example-file>.tgz
+```
+
+## Reducing the interval for local testing
+
+Override `GENERATION_INTERVAL_SECONDS` (and optionally the file/row bounds)
+without editing `.env` — e.g. via a `docker-compose.override.yml`, or:
+
+```bash
+GENERATION_INTERVAL_SECONDS=5 MAX_ROWS_PER_FILE=50 docker compose up --build
+```
+
+(Note: `env_file` values in `docker-compose.yml` are read from `.env`
+directly, so shell-exported variables only take effect if you also add a
+matching `environment:` override — a `docker-compose.override.yml` is the
+cleanest way to do this repeatably.)
+
+## Running the tests
+
+Tests use `pytest` and only ever touch temporary directories (`tmp_path`),
+never the real `data/` volume:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-dev.txt
+pytest tests/ -v
+```
+
+---
+
+# collector
+
+Watches the `file-intake` service's `archive/` directory for completed
+`.tgz` files, waits until each one is confirmed to have stopped growing,
+then copies, validates, and extracts it into its own storage — recording
+every file it sees in PostgreSQL along the way.
+
+It does not parse or validate CSV content, and does not convert anything to
+Parquet — that's future work.
+
+## Directory lifecycle
+
+| Path                        | Purpose                                                                 |
+|-------------------------------|---------------------------------------------------------------------------|
+| `/data/archive`               | The shared source directory populated by `file-intake`. The collector reads from it and, once it has fully extracted a file, is also the one thing allowed to delete from it (see Retention below). |
+| `/collector-data/incoming`    | Stable `.tgz` files copied from the source directory.                     |
+| `/collector-data/processing`  | Extracted CSV files, one subdirectory per archive, waiting to be claimed by `parquet-processor`. Never subject to retention. |
+| `/collector-data/processed`   | One subdirectory per archive, holding its `.tgz` (placed by collector) and, once `parquet-processor` has committed its batch, its `.csv` too (placed by `parquet-processor`). Subject to retention. |
+| `/collector-data/failed`      | Not written to by collector at all — this is where `parquet-processor` quarantines a CSV that failed validation. See parquet-processor's docs below. |
+
+**Mount design decision:** the compose file mounts only the `archive`
+subpath of the `rhino_data` volume into the collector, at `/data/archive`
+(`volumes: - type: volume, source: rhino_data, target: /data/archive,
+volume: subpath: archive`) — read-write. The collector never sees
+`file-intake`'s `generator-working/`, `landing/`, or `logs/` directories at
+all, and the mount is writable only because retention now needs to delete
+from `archive/` once a file is safely extracted.
+
+A file's journey: `archive/<file>.tgz` (source) →
+`incoming/<file>.tgz.partial` → `incoming/<file>.tgz` (atomic rename) →
+`processing/<stem>/<file>.csv` (extracted, `uncompressed_at` recorded) →
+`processed/<stem>/<file>.tgz` (atomic rename, collector's part done) →
+`processed/<stem>/<file>.csv` joins it once `parquet-processor` commits the
+batch containing it → both the whole `processed/<stem>/` directory *and*
+the original `archive/` source are eventually deleted by retention (the
+`processing/` side is already gone by then — see parquet-processor's
+Source File Completion docs below).
+
+## How file stability is checked
+
+The collector polls the source directory every
+`COLLECTOR_POLL_INTERVAL_SECONDS`. A newly seen `.tgz` file is inserted into
+`ingested_files` immediately (`confirmed_not_growing = false`) and its size
+is watched:
+
+- Every poll, if at least `FILE_STABILITY_WAIT_SECONDS` has elapsed since
+  the file was last checked, its current size is compared against the size
+  recorded at that last check.
+- **Unchanged** → the file is marked `confirmed_not_growing = true` and
+  becomes eligible for copying.
+- **Changed** → the new size is recorded and the timer resets; the file
+  must then go a full, uninterrupted stability period with no further size
+  change before it's considered stable.
+
+Multiple files are tracked independently and concurrently — waiting on one
+file's stability period never blocks polling or acting on any other file.
+
+**On restart:** in-memory stability timers are not persisted. A file that
+was mid-wait when the container restarted simply starts a fresh full
+stability period rather than trusting a size observed before the restart —
+simpler and safer than trying to reconstruct exact timing across a gap
+where the collector wasn't watching.
+
+## Idempotency
+
+The `filename` uniqueness constraint on `ingested_files` prevents duplicate
+rows. Beyond that, every stage checks the filesystem before acting:
+
+- Copy is skipped if the file already exists in `incoming/` or `processed/`.
+- Extraction is skipped if the file's `processing/<stem>/` directory already
+  has content (never silently overwritten).
+- The move to `processed/` is skipped if it's already there.
+- **The `processing/<stem>/` directory is the durable "fully handled"
+  marker.** It's the one artifact retention never deletes, so once it has
+  content, the collector skips copy/extract/move entirely for that
+  filename — even after its `processed/` copy and its `archive/` original
+  have both since been deleted by retention. Without this, a source file
+  (which keeps reappearing in every `archive/` scan until it's deleted)
+  would be endlessly recopied and re-extracted the moment its `processed/`
+  copy aged out.
+
+So a file that's constantly visible in `archive/` on every poll is only
+ever *acted on* once — polling repeatedly is safe, and so is restarting the
+container mid-lifecycle. Filename is the identity key for now; the code is
+structured so a checksum could be added to `insert_identified_file` /
+`get_file_record` later without changing the surrounding logic.
+
+## Copy workflow
+
+1. Copy `archive/<file>.tgz` to `incoming/<file>.tgz.partial`.
+2. Flush and `fsync` the destination.
+3. Verify the copied size matches the source size.
+4. Atomically rename `.partial` → the final filename.
+
+If anything fails, the exception is logged, any leftover `.partial` file is
+removed, and the file is retried on a later poll cycle. The source file in
+`archive/` is never modified during copying, and is only ever deleted much
+later, by retention, once it's been fully extracted (see below).
+
+## Archive validation and extraction
+
+Before extracting, each archive is checked for:
+
+- opens cleanly as a gzip-compressed tar;
+- contains at least one `.csv` member;
+- no entry is an absolute path, contains `../`, or is a symlink/hardlink
+  that would resolve outside the destination directory.
+
+Extraction only ever writes regular files whose resolved path stays inside
+`processing/<stem>/` — there's no bare `extractall()`. If validation fails,
+the file is logged and left in `incoming/` (not moved to `processed/`), and
+the collector moves on to the next file.
+
+## Retention
+
+Every poll cycle, the collector runs two independent retention passes, both
+using the same `PROCESSED_RETENTION_HOURS` window (default `4`):
+
+1. **`processed/<stem>/`** — since the parquet-processor started placing
+   each source's CSV beside its `.tgz` (`processed/<stem>/<file>.tgz` +
+   `.csv`), a whole per-source directory is deleted only once **all** of
+   these hold: it's older than the retention window, **and** its
+   `ingested_files` row has `parquet_completed_at` set. That flag is set by
+   `parquet-processor`, not by the collector itself — see
+   [parquet-processor's Source File Completion section](#source-file-completion)
+   below for exactly what it certifies. Age alone is never enough here: a directory belonging
+   to a source that's still forming/processing/failed in a batch, or that
+   the parquet-processor hasn't even claimed yet, is retained no matter how
+   old it is.
+2. **`archive/`** — a `.tgz` source file is deleted only if *both* of these
+   hold: it's older than the retention window, **and** its `ingested_files`
+   row already has `uncompressed_at` set (i.e. the collector has fully
+   extracted it). `deleted_from_archive_at` is recorded when it happens.
+
+**Design decision — why collector reads a flag instead of querying the
+parquet_* tables directly:** `parquet-processor` sets
+`ingested_files.parquet_completed_at` as the very last thing it does for a
+source, once that source's entire batch has committed. Collector's
+`retention.py` only ever reads this one column — it has no knowledge of
+`parquet_batches` / `parquet_batch_sources` / `parquet_batch_outputs` at
+all. This keeps the two services' code fully decoupled (matching how every
+other service here owns its own schema knowledge end to end) while still
+giving collector a correct, safe signal.
+
+`processing/<stem>/` — CSVs not yet claimed by a batch — and
+`data-store/parquet/` are never touched by collector's retention at all.
+
+## `ingested_files` table
+
+Created automatically by [`database/init/`](database/init/) the first time
+the `database` container starts against an empty volume. Numbered scripts
+run in order — `001_create_ingested_files.sql` creates the table,
+`002_add_lifecycle_tracking_columns.sql` adds the three timestamp columns
+below. Further scripts can be added the same way; a real migration tool
+can replace this mechanism later without changing the collector's
+`database.py`.
+
+```sql
+CREATE TABLE IF NOT EXISTS ingested_files (
+    id BIGSERIAL PRIMARY KEY,
+    date_time TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    filename TEXT NOT NULL,
+    identified_on_file_intake TIMESTAMPTZ NOT NULL,
+    size_bytes BIGINT NOT NULL,
+    confirmed_not_growing BOOLEAN NOT NULL DEFAULT FALSE,
+    CONSTRAINT ingested_files_filename_key UNIQUE (filename)
+);
+
+ALTER TABLE ingested_files
+    ADD COLUMN IF NOT EXISTS uncompressed_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS deleted_from_processed_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS deleted_from_archive_at TIMESTAMPTZ;
+
+ALTER TABLE ingested_files
+    ADD COLUMN IF NOT EXISTS parquet_completed_at TIMESTAMPTZ;
+```
+
+| Column                       | Set when                                                          |
+|---------------------------------|------------------------------------------------------------------|
+| `confirmed_not_growing`      | The file's size held steady for one full stability period.        |
+| `uncompressed_at`            | The archive was successfully extracted into `processing/`.        |
+| `deleted_from_processed_at`  | Retention deleted its copy from `processed/`.                     |
+| `deleted_from_archive_at`    | Retention deleted the original from `archive/` (only possible after `uncompressed_at` is set). |
+| `parquet_completed_at`       | Set by `parquet-processor` (not by collector) once this source's entire batch has committed. Gates `processed/` retention. |
+
+## Configuration
+
+| Variable                            | Default            | Description                                        |
+|----------------------------------------|----------------------|-------------------------------------------------------|
+| `LOG_LEVEL`                          | `INFO`               | Python logging level                                  |
+| `SOURCE_ARCHIVE_DIRECTORY`           | `/data/archive`      | Shared source directory to monitor (read-write; see Retention) |
+| `COLLECTOR_DATA_ROOT`                | `/collector-data`    | Root of the collector's own storage                   |
+| `COLLECTOR_POLL_INTERVAL_SECONDS`    | `5`                  | Seconds between scans of the source directory         |
+| `FILE_STABILITY_WAIT_SECONDS`        | `60`                 | Required unchanged-size period before a file is stable|
+| `PROCESSED_RETENTION_HOURS`          | `4`                  | Age after which entries in `processed/` are deleted, and after which already-extracted sources in `archive/` are deleted |
+| `DB_CONNECT_RETRY_INTERVAL_SECONDS`  | `5`                  | Delay between database connection retries             |
+| `POSTGRES_DB`                        | `event_processor`    | Database name                                          |
+| `POSTGRES_USER`                      | `event_processor`    | Database user                                           |
+| `POSTGRES_PASSWORD`                  | `change-me`          | Database password (set via `.env`, never hard-coded)   |
+| `POSTGRES_HOST`                      | `database`           | Postgres hostname (the compose service name)           |
+| `POSTGRES_PORT`                      | `5432`               | Postgres port                                           |
+
+## Database connection behaviour
+
+On startup, the collector retries connecting to PostgreSQL indefinitely
+(logging each failed attempt) rather than crashing if `database` isn't
+ready yet. Docker Compose also gates this with a healthcheck:
+`collector` has `depends_on: database: condition: service_healthy`, so it
+won't even start until `pg_isready` succeeds inside the `database`
+container.
+
+## Watching collector logs
+
+```bash
+docker compose logs -f collector
+```
+
+Example log lines:
+
+```
+2026-08-03T14:45:10Z INFO file_identified filename=events_20260803T144500.tgz size_bytes=482910 source=/data/archive/events_20260803T144500.tgz
+2026-08-03T14:46:10Z INFO file_confirmed_stable filename=events_20260803T144500.tgz size_bytes=482910
+2026-08-03T14:46:10Z INFO copy_completed filename=events_20260803T144500.tgz size_bytes=482910 destination=/collector-data/incoming/events_20260803T144500.tgz
+2026-08-03T14:46:10Z INFO extraction_completed filename=events_20260803T144500.tgz extracted_files=['events_20260803T144500.csv'] count=1 duration_ms=12
+2026-08-03T14:46:10Z INFO archive_moved_to_processed filename=events_20260803T144500.tgz destination=/collector-data/processed/events_20260803T144500/events_20260803T144500.tgz
+2026-08-03T19:02:00Z INFO processed_file_deleted filename=events_20260803T144500.tgz age_seconds=15410 retention_hours=4
+2026-08-03T19:02:00Z INFO archive_file_deleted filename=events_20260803T144500.tgz age_seconds=15470 retention_hours=4
+```
+
+## Connecting to PostgreSQL
+
+```bash
+docker compose exec database psql -U event_processor -d event_processor
+```
+
+## Inspecting the `ingested_files` table
+
+```sql
+SELECT
+    id,
+    date_time,
+    filename,
+    identified_on_file_intake,
+    size_bytes,
+    confirmed_not_growing,
+    uncompressed_at,
+    deleted_from_processed_at,
+    deleted_from_archive_at
+FROM ingested_files
+ORDER BY identified_on_file_intake DESC;
+```
+
+Or in one line from the shell:
+
+```bash
+docker compose exec database psql -U event_processor -d event_processor -c \
+  "SELECT filename, confirmed_not_growing, uncompressed_at, deleted_from_processed_at, deleted_from_archive_at FROM ingested_files ORDER BY identified_on_file_intake DESC;"
+```
+
+## Running the tests
+
+Collector tests use `pytest`, temporary directories, and an in-memory fake
+repository (`tests/fakes.py`) that implements the same interface as
+`PostgresFileRepository` — no live Postgres is needed to exercise the
+identification / stability / copy / extraction / retention logic. Database
+connection *retry* behaviour is tested with a fake `connect_func`; the
+actual SQL is exercised by running the full stack and inspecting the table
+as above.
+
+```bash
+python3 -m venv .venv-collector
+source .venv-collector/bin/activate
+pip install -r services/collector/requirements.txt -r requirements-dev.txt
+pytest services/collector/tests -v
+```
+
+Run this as a separate `pytest` invocation from `file-intake`'s tests —
+both services define their own top-level `app` package, so running them in
+the same process would collide.
+
+---
+
+# data-store
+
+Owns the persistent volume the Parquet dataset lives on: `/data-store`,
+containing `working/`, `parquet/`, and `failed/`. It has no query API or
+engine yet — that's later work. Its job right now is purely to be a
+distinct deployment and storage boundary: `file-intake` and `collector`
+have no access to this volume at all; only `parquet-processor` does.
+
+On startup it creates all three directories if missing, writes and deletes
+a probe file in each to confirm they're actually writable, logs
+`data_store_ready`, and then just waits — handling `SIGTERM`/`SIGINT`
+cleanly like every other service here.
+
+```bash
+docker compose logs -f data-store
+```
+
+---
+
+# parquet-processor
+
+Converts the CSVs the collector has extracted into a partitioned Parquet
+dataset. It does not parse CSVs one at a time and write one Parquet file
+per CSV — see below for why, and what it does instead. It does not
+implement a query API, authentication, Parquet compaction, or anomaly
+detection — those are separate, later tasks.
+
+## Source-file processing vs. batch processing
+
+Earlier services in this pipeline (`file-intake`, `collector`) each act on
+one file at a time: generate one archive, copy one archive, extract one
+archive. `parquet-processor` is different by design — **the batch, not the
+individual CSV, is the unit of work.** It waits until it has a batch's
+worth of CSVs (by one of four rules below), then reads every CSV in that
+batch, combines their rows by event hour, and writes as few Parquet files
+as make sense for the data — routinely far fewer files than there were
+input CSVs, with rows from many different `.tgz` archives sitting side by
+side in the same Parquet file. Every row still carries exactly which CSV
+and which archive it came from (see Source lineage, below) — batching
+changes how data is grouped for storage, not what can be traced back about
+any individual event.
+
+## How batches are triggered
+
+`parquet-processor` polls `/collector-data/processing` every
+`PARQUET_PROCESSOR_POLL_INTERVAL_SECONDS` for CSVs nobody has claimed yet.
+A batch starts as soon as **any one** of these becomes true:
+
+| Trigger            | Condition                                                            |
+|----------------------|--------------------------------------------------------------------|
+| `max_files`         | `MAX_CSV_FILES_PER_BATCH` (default `100`) CSVs are waiting.          |
+| `max_rows`          | The accumulated row count would reach `MAX_ROWS_PER_BATCH` (default `1,000,000`). |
+| `max_wait`          | The oldest waiting CSV has been sitting for `MAX_BATCH_WAIT_SECONDS` (default `600`), even if neither cap was reached. |
+| `oversized_source`  | The single oldest waiting CSV *alone* already exceeds `MAX_ROWS_PER_BATCH`. It becomes its own one-file batch immediately, rather than blocking behind normal batch formation or being permanently skipped. |
+
+Row counts used for these thresholds are **exact**, not estimated — each
+candidate CSV is scanned once with a fast byte-level newline count (no CSV
+parsing) before it's considered, so `MAX_ROWS_PER_BATCH` is a hard,
+precisely-enforced cap: a batch never deliberately contains more than
+`MAX_CSV_FILES_PER_BATCH` files or `MAX_ROWS_PER_BATCH` rows. If nothing
+has been triggered, `parquet-processor` just logs what it's waiting on and
+polls again.
+
+`TARGET_PARQUET_FILE_SIZE_MB` (default `128`) is the fourth configuration
+value, but it doesn't gate *when* a batch starts — it controls how output
+within an already-triggered batch is chunked into files (see Target file
+sizing, below).
+
+## How multiple CSV files combine into shared Parquet output
+
+Once a batch is claimed, every one of its CSVs is read (in bounded chunks,
+not all at once — see Memory bounds), and every row is routed to a
+partition buffer keyed by that row's own `date_time` (year/month/day/hour).
+Rows from different source CSVs — and different `.tgz` archives — landing
+in the same hour are simply appended to the same in-progress buffer, and
+end up in the same Parquet file when that buffer is flushed. A four-CSV
+batch spanning two hours might produce:
+
+```
+/data-store/parquet/year=2026/month=08/day=03/hour=15/
+    part-<batch-id>-0001.parquet   # rows from file-a.csv, file-b.csv, file-c.csv
+/data-store/parquet/year=2026/month=08/day=03/hour=16/
+    part-<batch-id>-0001.parquet   # rows from file-b.csv, file-d.csv
+    part-<batch-id>-0002.parquet   # more hour=16 rows, once the first file hit its target size
+```
+
+Rows from different hours are never mixed into the same file, no matter
+how small the resulting file ends up.
+
+## Event-time partitioning
+
+Output is partitioned by each row's **own** `date_time` —
+`year=/month=/day=/hour=` — never by CSV creation time, archive creation
+time, `collector_identified_at`, or batch creation time. A single batch
+commonly writes into several hour partitions if its source rows span more
+than one hour.
+
+## Target Parquet file sizing
+
+Rows for a given partition are buffered (as a PyArrow table, so `.nbytes`
+gives an accurate estimate) and flushed to a `.parquet.partial` file once
+that estimate reaches `TARGET_PARQUET_FILE_SIZE_MB`. This is a target, not
+a guarantee — a partition with too little data, or the tail end of a
+batch, produces a smaller final file rather than being padded, merged
+across batches, or held back. To bound memory use, buffers are also
+re-checked periodically while still reading through a batch's CSVs (every
+5,000 rows read, across all sources), not only once the whole batch has
+been read — so one very active partition can't grow unbounded across a
+1,000,000-row batch.
+
+Within each Parquet file, `server_type`, `source_program`, `sql_verb`,
+`database_name`, and `service_name` use dictionary encoding (small,
+repeated value sets), and rows are grouped into row groups of 65,536 rows —
+a middle ground between per-row-group overhead (too small) and predicate
+pushdown granularity for filtering by `date_time` or `server_host_name`
+(too large). See `app/parquet_schema.py` for the full schema and the
+reasoning inline.
+
+## Source lineage
+
+Every Parquet row carries, unconditionally:
+
+| Field                       | Meaning                                                              |
+|--------------------------------|---------------------------------------------------------------------|
+| `source_archive`             | The originating `.tgz` filename.                                     |
+| `source_filename`             | The originating CSV filename.                                        |
+| `source_record_number`       | 1-based row number within that CSV (data rows only, header excluded).|
+| `collector_identified_at`    | When `collector` first saw that archive (`ingested_files.identified_on_file_intake`). |
+| `batch_id`                  | Which batch produced this row.                                       |
+| `schema_version`             | The Parquet schema version this row was written under.                |
+
+Combined with `parquet_batch_sources` and `parquet_batch_outputs` in
+Postgres, any row can be traced: Parquet row → `batch_id` → its
+`parquet_batches` row → its `parquet_batch_sources` rows → the exact source
+CSV and `.tgz` archive → `source_record_number` back to the exact original
+CSV line.
+
+### Deterministic `event_id`
+
+`event_id` is a SHA-256 hex digest over `source_archive`, `source_filename`,
+`source_record_number`, `date_time`, `server_host_name`, `db_user_name`,
+and `full_sql`, joined with `|` (see `app/lineage.py`). It is **not** a
+random UUID — reprocessing the exact same source row (say, after the crash
+recovery scenario described below) always produces the same `event_id`,
+which makes any resulting duplicate rows trivially detectable/de-duplicable
+by a downstream consumer.
+
+### `sql_fingerprint`
+
+A stable fingerprint for "the same query shape regardless of literal
+values." Exact algorithm (see `app/fingerprint.py`, `normalize_sql()`):
+
+1. Lowercase the entire string.
+2. Replace every quoted string literal (`'...'` or `"..."`) with a single `?`.
+3. Replace every standalone numeric literal with a single `?` (digits that
+   are part of an identifier, like `table2`, are left alone).
+4. Collapse all whitespace runs to a single space and trim the ends.
+5. Strip one trailing semicolon, if present.
+6. SHA-256 hex digest of the result.
+
+So `SELECT * FROM customers WHERE customer_id = 1234;` and
+`select * from customers where customer_id = 9876` produce the same
+fingerprint. This is deliberately simple textual normalization, not a SQL
+parser — see `services/parquet-processor/tests/test_fingerprint.py` for the
+exact behavior this guarantees (and doesn't — e.g. SQL-style doubled-quote
+escaping inside a literal isn't specially handled).
+
+### SQL classification
+
+`is_read` / `is_write` / `is_ddl` / `is_privilege_change` are derived from
+`sql_verb` (`app/classification.py`):
+
+| Category           | Verbs                                                    |
+|-----------------------|----------------------------------------------------------|
+| Read                | `SELECT`, `SHOW`, `DESCRIBE`, `EXPLAIN`                    |
+| Write               | `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `CALL`  |
+| DDL                 | `CREATE`, `ALTER`, `DROP`, `RENAME`, `COMMENT`             |
+| Privilege change    | `GRANT`, `REVOKE`                                          |
+
+An unrecognised verb keeps its original value in `sql_verb`, gets all four
+classification flags set to `false`, logs a warning, and never fails the
+batch.
+
+## Database tables
+
+Created by [`database/init/003_create_parquet_processing_tables.sql`](database/init/003_create_parquet_processing_tables.sql).
+PostgreSQL stores processing metadata only — individual event rows live
+exclusively in Parquet, never in the database.
+
+- **`parquet_batches`** — one row per batch: status (`forming` → `ready` →
+  `processing` → `completed`/`failed`), trigger, row/file counts, timing,
+  `error_message`.
+- **`parquet_batch_sources`** — one row per claimed CSV: which batch, which
+  `ingested_files` row, status (`claimed` → `processing` →
+  `completed`/`failed`), row count, and — on failure — `error_row_number` +
+  `error_message`. `UNIQUE (source_archive, source_filename)` is the
+  concurrency-safety mechanism (see Database-backed claiming, below).
+- **`parquet_batch_outputs`** — one row per final Parquet file: which
+  batch, its `year`/`month`/`day`/`hour` partition, its path, row count,
+  size. `parquet_path` is `UNIQUE` — the database, like the filesystem,
+  never records the same final file twice.
+
+## Database-backed claiming
+
+A CSV is claimed with `INSERT INTO parquet_batch_sources (...) ON CONFLICT
+(source_archive, source_filename) DO NOTHING RETURNING id`. This is chosen
+over `SELECT ... FOR UPDATE SKIP LOCKED` deliberately: `SKIP LOCKED` is the
+right tool when there's a pre-populated queue table of "available" rows to
+lock and skip past; here, a file's availability is defined by the *absence*
+of a `parquet_batch_sources` row, which `SKIP LOCKED` has nothing to lock.
+`ON CONFLICT DO NOTHING` is the standard, documented PostgreSQL idiom for
+"insert if not already claimed, safely under concurrency" — the exact same
+approach `collector` already uses for `ingested_files`. Even though only
+one `parquet-processor` instance runs today, this guarantees a source CSV
+can never belong to more than one active batch, regardless of how many
+instances are ever run.
+
+## Failure and rollback
+
+`parquet-processor` never writes into `/data-store/parquet/` (final
+storage) or marks anything `completed` in the database until the **entire**
+batch — every claimed source, every partition output — has been fully read
+and validated. Until that single commit point, everything lives under
+`/data-store/working/<batch-id>/`, including a `manifest.json` (batch id,
+trigger, and every claimed source's path and expected row count, for
+diagnostics). That's the whole rollback strategy: there is nothing to undo
+in final storage, because nothing was ever written there before the batch
+proved good end to end.
+
+If any source CSV fails header or row validation (a single invalid row
+fails its whole CSV, which fails the whole batch — malformed rows are never
+silently skipped):
+
+1. The batch's `parquet_batches` row is marked `failed`, with the error
+   recorded.
+2. The one responsible source is marked `failed` in `parquet_batch_sources`
+   (with `error_row_number` and `error_message`), and its CSV is moved to
+   `/collector-data/failed/<source-archive-name>/source.csv`, alongside an
+   `error.json` (batch id, source archive/filename, row number, error
+   category, message, timestamp).
+3. Every *other* claimed source for that batch is released — its
+   `parquet_batch_sources` row is deleted outright, making it immediately
+   claimable again by a future batch. A CSV is never moved to the failure
+   area just because a sibling CSV in the same batch failed.
+4. The batch's working directory is discarded.
+
+The same rollback path also covers infrastructure-level problems (a
+Parquet file that fails to validate after writing, an input/output row
+count mismatch, or any unexpected exception) — in those cases no single
+source is "responsible," so all claimed sources are released rather than
+any one of them being quarantined.
+
+## Restart recovery
+
+Checked every poll cycle (including the first one after startup), not just
+once at boot: any batch that has been sitting in `forming`/`ready`/
+`processing` for longer than `PARQUET_STALE_BATCH_MINUTES` (default `30`)
+is treated as abandoned and rolled back — marked `failed`, all its claimed
+sources released, its working directory removed.
+
+This is safe because of the same commit-point design described above: a
+batch found non-`completed` was interrupted before ever writing to final
+storage in the overwhelming majority of cases, so there is nothing in
+`/data-store/parquet/` for recovery to reconcile — just a working directory
+of temporary files to discard.
+
+**Known accepted edge case:** a crash landing in the narrow window *during*
+the final commit loop — after some partition files were already atomically
+moved into final storage and recorded in `parquet_batch_outputs`, but
+before the batch itself reached `completed` — leaves those already-written
+files exactly where they are. They are valid, self-contained Parquet data,
+and recovery **never deletes or overwrites** them, even though the batch's
+own row ends up `failed`. Recovery still releases that batch's sources, so
+a later batch reprocesses them — and because `event_id` is a deterministic
+hash of stable source fields (not `batch_id`), any resulting duplicate rows
+carry the *same* `event_id` as the ones already committed, so they're
+trivially de-duplicable downstream. This trade-off keeps recovery simple
+and never risks corrupting or losing already-committed data, at the cost of
+a small, detectable chance of duplicate rows after a crash in that specific
+window. See `app/recovery.py` for the full reasoning in code.
+
+## Source File Completion
+
+Once a batch fully commits, each of its source CSVs is moved from
+`/collector-data/processing/<stem>/<file>.csv` to
+`/collector-data/processed/<stem>/<file>.csv` — beside the `.tgz` the
+collector already placed there — and its now-empty `processing/<stem>/`
+directory is removed. Only after that move does `parquet-processor` set
+`ingested_files.parquet_completed_at`, the flag collector's own retention
+reads (see collector's Retention section above) to know it's finally safe
+to delete `processed/<stem>/` once it's old enough.
+
+## Memory bounds
+
+Source CSVs are read with Python's standard `csv` module in a streaming
+fashion (one row at a time, never the whole file into memory), and
+partition buffers are periodically flushed well before a whole batch's
+worth of rows would ever need to sit in memory at once (every 5,000 rows
+read, checked against `TARGET_PARQUET_FILE_SIZE_MB`) — see Target file
+sizing, above, and `app/batch_processor.py`'s `CHUNK_SIZE`.
+
+## Configuration
+
+| Variable                              | Default                          | Description                                    |
+|------------------------------------------|-------------------------------------|---------------------------------------------------|
+| `LOG_LEVEL`                            | `INFO`                              | Python logging level                               |
+| `PROCESSING_DIRECTORY`                | `/collector-data/processing`        | Where collector leaves extracted CSVs              |
+| `PROCESSED_DIRECTORY`                 | `/collector-data/processed`         | Where completed CSVs are moved beside their `.tgz` |
+| `FAILED_DIRECTORY`                    | `/collector-data/failed`            | Where invalid CSVs are quarantined                 |
+| `DATA_STORE_ROOT`                     | `/data-store`                       | Root of the data-store volume                       |
+| `MAX_CSV_FILES_PER_BATCH`             | `100`                               | Batch file-count trigger / hard cap                |
+| `MAX_ROWS_PER_BATCH`                  | `1000000`                           | Batch row-count trigger / hard cap                 |
+| `MAX_BATCH_WAIT_SECONDS`              | `600`                               | Max wait before batching whatever is available     |
+| `TARGET_PARQUET_FILE_SIZE_MB`         | `128`                               | Target (not guaranteed) size per output file       |
+| `PARQUET_PROCESSOR_POLL_INTERVAL_SECONDS` | `5`                              | Seconds between scans of `processing/`             |
+| `PARQUET_COMPRESSION`                 | `snappy`                            | Parquet compression codec                          |
+| `PARQUET_SCHEMA_VERSION`              | `1`                                 | Written into every row and `parquet_batches`       |
+| `PARQUET_STALE_BATCH_MINUTES`         | `30`                                | Age before an unfinished batch is recovered/rolled back |
+| `POSTGRES_*`, `DB_CONNECT_RETRY_INTERVAL_SECONDS` | — (shared with collector)  | Same connection-retry behaviour as collector       |
+
+## Watching logs
+
+```bash
+docker compose logs -f parquet-processor
+```
+
+```
+2026-08-03T16:20:00Z INFO batch_trigger_met trigger=max_files candidate_files=100
+2026-08-03T16:20:00Z INFO files_claimed batch_id=20260803T162000-a82f19c4 count=100 source_rows=814322
+2026-08-03T16:20:01Z INFO partitions_selected batch_id=20260803T162000-a82f19c4 partitions=[(2026, 8, 3, 15), (2026, 8, 3, 16), (2026, 8, 3, 17)]
+2026-08-03T16:20:18Z INFO final_parquet_file_created batch_id=20260803T162000-a82f19c4 path=/data-store/parquet/year=2026/month=08/day=03/hour=16/part-20260803T162000-a82f19c4-0001.parquet rows=132048 size_bytes=71288214
+2026-08-03T16:30:10Z INFO batch_completed batch_id=20260803T162000-a82f19c4 source_files=100 source_rows=814322 parquet_rows=814322 parquet_files=6 partitions=3 total_size_bytes=427819210 trigger=max_files duration_ms=18230
+```
+
+## Inspecting batch records
+
+```bash
+docker compose exec database \
+  psql -U event_processor -d event_processor \
+  -c "SELECT * FROM parquet_batches ORDER BY created_at DESC;"
+
+docker compose exec database psql -U event_processor -d event_processor -c \
+  "SELECT source_archive, source_filename, processing_status, source_row_count FROM parquet_batch_sources ORDER BY created_at DESC;"
+
+docker compose exec database psql -U event_processor -d event_processor -c \
+  "SELECT parquet_path, partition_year, partition_month, partition_day, partition_hour, row_count FROM parquet_batch_outputs ORDER BY created_at DESC;"
+```
+
+## Inspecting Parquet output
+
+```bash
+find data-store/parquet -type f -name "*.parquet"
+```
+
+With [DuckDB](https://duckdb.org/) (no separate query service needed for
+local inspection — reads the files directly):
+
+```sql
+SELECT *
+FROM read_parquet(
+    '/data-store/parquet/year=*/month=*/day=*/hour=*/*.parquet',
+    hive_partitioning = true
+)
+WHERE date_time BETWEEN
+    TIMESTAMP '2026-08-03 15:00:00'
+    AND TIMESTAMP '2026-08-03 16:00:00'
+AND server_host_name = 'db-server-018'
+ORDER BY date_time;
+```
+
+## Running the tests
+
+Like collector's, these tests use `pytest`, temporary directories, and an
+in-memory fake repository (`tests/fakes.py`) implementing the same
+interface as `ParquetRepository` — including its `ON CONFLICT`-style claim
+semantics — so the full identify → claim → validate → write → commit →
+rollback → recovery logic is exercised without a live Postgres or a real
+multi-container stack.
+
+```bash
+python3 -m venv .venv-parquet-processor
+source .venv-parquet-processor/bin/activate
+pip install -r services/parquet-processor/requirements.txt -r requirements-dev.txt
+pytest services/parquet-processor/tests -v
+```
+
+Run this as its own `pytest` invocation, separate from `file-intake`'s and
+`collector`'s tests, for the same reason as before: each service defines
+its own top-level `app` package.
