@@ -1,7 +1,8 @@
-# Rhino
+# Rhino Logging
 
-Rhino is an event processing pipeline, built up as a set of independent
-Docker Compose services. There is still no query API or web interface —
+Rhino Logging is an event processing pipeline, built up as a set of
+independent Docker Compose services, with a React frontend. There is still
+no backend query API — the frontend does not talk to any service yet, and
 that's a later task.
 
 ## Services
@@ -13,12 +14,15 @@ that's a later task.
 | `database`          | PostgreSQL. Tracks every file the collector has identified, and all batch processing metadata. | official `postgres` image + [`database/init/`](database/init/) |
 | `parquet-processor` | Batches many extracted CSVs together and converts them into partitioned Parquet output.       | [`services/parquet-processor/`](services/parquet-processor/) |
 | `data-store`        | Owns the persistent volume the Parquet dataset lives on. No API yet — just storage.           | [`services/data-store/`](services/data-store/) |
+| `frontend`          | The Rhino Logging React dashboard. Static landing page only — no backend calls yet.           | [`services/frontend/`](services/frontend/) |
 
-Each service is a self-contained Python package under its own
-`services/<name>/` directory — its own `Dockerfile`, `requirements.txt`,
-`app/` package, and `tests/`. Nothing is shared between them at the code
-level; they only share data through Docker volumes, and coordinate through
-the `database` service. If you're looking for a particular container's
+Each service is a self-contained package under its own `services/<name>/`
+directory — its own `Dockerfile` and, for the Python services, its own
+`requirements.txt`, `app/` package, and `tests/`. Nothing is shared between
+them at the code level; they only share data through Docker volumes, and
+coordinate through the `database` service. `frontend` doesn't share
+anything with the others yet — it's not wired to the database or to any
+other container's API. If you're looking for a particular container's
 logic, that container's directory is the only place to look.
 
 ```
@@ -65,38 +69,59 @@ rhino/
 │   │   ├── Dockerfile
 │   │   └── app/
 │   │       └── main.py             # Creates dirs, validates writable, logs ready, waits
-│   └── parquet-processor/
+│   ├── parquet-processor/
+│   │   ├── Dockerfile
+│   │   ├── requirements.txt        # psycopg2-binary, pyarrow
+│   │   ├── app/
+│   │   │   ├── main.py             # Entrypoint: logging, dirs, signal handling, poll loop
+│   │   │   ├── config.py           # Env var parsing / defaults
+│   │   │   ├── database.py         # Retry-aware connect() + ParquetRepository
+│   │   │   ├── models.py           # CsvCandidate / BatchDecision / ParquetBatch(Source|Output)
+│   │   │   ├── discovery.py        # Finds unclaimed CSVs, exact row counts
+│   │   │   ├── batch_formation.py  # Applies the 4 batch-trigger rules
+│   │   │   ├── input_schema.py     # Source CSV header/row validation
+│   │   │   ├── classification.py   # sql_verb -> is_read/is_write/is_ddl/is_privilege_change
+│   │   │   ├── fingerprint.py      # sql_fingerprint normalization + hash
+│   │   │   ├── lineage.py          # Deterministic event_id
+│   │   │   ├── row_transform.py    # Input row -> full Parquet output row
+│   │   │   ├── parquet_schema.py   # PyArrow schema + row group size
+│   │   │   ├── parquet_writer.py   # Streaming per-partition writer, size-targeted rollover
+│   │   │   ├── batch_processor.py  # The Safe Output Workflow + rollback
+│   │   │   └── recovery.py         # Startup/periodic stale-batch rollback
+│   │   └── tests/
+│   │       ├── conftest.py
+│   │       ├── fakes.py            # In-memory repository stand-in used by tests
+│   │       ├── test_config.py
+│   │       ├── test_discovery.py
+│   │       ├── test_batch_formation.py
+│   │       ├── test_input_schema.py
+│   │       ├── test_classification.py
+│   │       ├── test_fingerprint.py
+│   │       ├── test_lineage.py
+│   │       ├── test_parquet_writer.py
+│   │       ├── test_batch_processor.py
+│   │       └── test_recovery.py
+│   └── frontend/
 │       ├── Dockerfile
-│       ├── requirements.txt        # psycopg2-binary, pyarrow
-│       ├── app/
-│       │   ├── main.py             # Entrypoint: logging, dirs, signal handling, poll loop
-│       │   ├── config.py           # Env var parsing / defaults
-│       │   ├── database.py         # Retry-aware connect() + ParquetRepository
-│       │   ├── models.py           # CsvCandidate / BatchDecision / ParquetBatch(Source|Output)
-│       │   ├── discovery.py        # Finds unclaimed CSVs, exact row counts
-│       │   ├── batch_formation.py  # Applies the 4 batch-trigger rules
-│       │   ├── input_schema.py     # Source CSV header/row validation
-│       │   ├── classification.py   # sql_verb -> is_read/is_write/is_ddl/is_privilege_change
-│       │   ├── fingerprint.py      # sql_fingerprint normalization + hash
-│       │   ├── lineage.py          # Deterministic event_id
-│       │   ├── row_transform.py    # Input row -> full Parquet output row
-│       │   ├── parquet_schema.py   # PyArrow schema + row group size
-│       │   ├── parquet_writer.py   # Streaming per-partition writer, size-targeted rollover
-│       │   ├── batch_processor.py  # The Safe Output Workflow + rollback
-│       │   └── recovery.py         # Startup/periodic stale-batch rollback
-│       └── tests/
-│           ├── conftest.py
-│           ├── fakes.py            # In-memory repository stand-in used by tests
-│           ├── test_config.py
-│           ├── test_discovery.py
-│           ├── test_batch_formation.py
-│           ├── test_input_schema.py
-│           ├── test_classification.py
-│           ├── test_fingerprint.py
-│           ├── test_lineage.py
-│           ├── test_parquet_writer.py
-│           ├── test_batch_processor.py
-│           └── test_recovery.py
+│       ├── package.json
+│       ├── package-lock.json
+│       ├── tsconfig.json
+│       ├── vite.config.ts
+│       ├── index.html
+│       └── src/
+│           ├── main.tsx
+│           ├── App.tsx                 # Top-level layout: header + intro + status cards
+│           ├── App.css
+│           ├── App.test.tsx
+│           ├── vite-env.d.ts
+│           ├── assets/
+│           │   └── rhino.jpg           # Mascot image (see Rhino graphic, below)
+│           ├── components/
+│           │   ├── Header.tsx
+│           │   ├── RhinoGraphic.tsx
+│           │   └── StatusCard.tsx
+│           └── test/
+│               └── setup.ts
 └── tests/                          # file-intake's tests
     ├── conftest.py
     ├── test_config.py
@@ -116,9 +141,14 @@ Or in the background:
 docker compose up --build -d
 ```
 
-This starts all five containers. `collector` and `parquet-processor` both
+This starts all six containers. `collector` and `parquet-processor` both
 wait for `database`'s healthcheck before starting
-(`depends_on: condition: service_healthy`).
+(`depends_on: condition: service_healthy`); `frontend` has no `depends_on`
+at all and starts immediately — it's a static page today, with nothing to
+wait on.
+
+Open the dashboard at [http://localhost:5173](http://localhost:5173) (or
+whatever `FRONTEND_PORT` you've configured).
 
 Stop everything with:
 
@@ -950,3 +980,123 @@ pytest services/parquet-processor/tests -v
 Run this as its own `pytest` invocation, separate from `file-intake`'s and
 `collector`'s tests, for the same reason as before: each service defines
 its own top-level `app` package.
+
+---
+
+# frontend
+
+The Rhino Logging dashboard — a React + TypeScript + Vite single-page app.
+This stage is deliberately minimal: it establishes the visual identity and
+proves the container runs inside the existing Compose environment. It does
+not call any backend service, query PostgreSQL, or show real status —
+**every service card is a static placeholder.**
+
+## Product name
+
+The product is called **Rhino Logging**. The name is not hard-coded in
+multiple places in the source — it comes from the `VITE_APP_NAME`
+environment variable (`App.tsx`), with `"Rhino Logging"` as the fallback
+if the variable is ever unset:
+
+```tsx
+const appName = import.meta.env.VITE_APP_NAME || DEFAULT_APP_NAME
+```
+
+## Rhino graphic
+
+The mascot (`components/RhinoGraphic.tsx`) renders `src/assets/rhino.jpg`
+as a plain `<img>`, with descriptive `alt` text standing in for the SVG
+`title`/`description` pattern the project otherwise defaults to for
+locally-authored graphics. This deviates from the project's usual
+"original inline SVG, no external asset" approach: the image is a
+pre-existing illustration the project owner supplied directly (not fetched
+from the internet, not a large base64 blob — it's bundled as a normal
+static asset, hashed and served as its own file by Vite, e.g.
+`dist/assets/rhino-<hash>.jpg`) and confirmed as usable in this project.
+See `App.test.tsx`'s `'shows an accessible rhino mascot graphic'` test for
+how its accessibility is verified (`getByRole('img', { name: /rhino
+logging mascot/i })`).
+
+## Layout and visual style
+
+A single page: `Header` (mascot + `h1` product name + tagline) above
+`main`, which holds an intro paragraph and a responsive grid of five
+`StatusCard`s — one per existing platform service, each honestly reading
+`Status: Not connected`. The grid (`grid-template-columns: repeat(auto-fit,
+minmax(220px, 1fr))`) collapses to a single column on narrow viewports
+without a media query; a small breakpoint at 480px adjusts header/page
+padding for mobile. Styling is one plain CSS file (`App.css`, no CSS
+Modules needed at this size) using CSS custom properties for a neutral
+cream background, rounded cards with a hairline border and a restrained
+shadow, and one consistent accent colour (a warm amber, `--color-accent`)
+used only for the card top-border accent — never as body text, to keep
+contrast comfortably within WCAG AA.
+
+## Accessibility
+
+- Exactly one `h1` (the product name); `h2` for "Platform overview"; `h3`
+  per status card name — a real heading hierarchy, not styled `div`s.
+- The mascot has an accessible name via `alt` text (see above).
+- `header`, `main`, `section` are real semantic landmarks.
+- No interactive controls exist yet, so there's nothing that isn't already
+  keyboard-reachable by default.
+- Verified at narrow widths via the CSS grid's natural single-column
+  collapse (see Layout, above).
+
+## Configuration
+
+| Variable         | Default          | Description                                      |
+|--------------------|--------------------|-----------------------------------------------------|
+| `FRONTEND_PORT`   | `5173`             | Host port the Vite dev server is published on       |
+| `VITE_APP_NAME`   | `Rhino Logging`    | Product name shown in the header (fallback applies if unset) |
+
+The Vite dev server binds `0.0.0.0` (`vite --host 0.0.0.0`, also set in
+`vite.config.ts`) so it's reachable from outside the container, and does
+not `depends_on` any other service — the static page has nothing to wait
+on.
+
+## Health check
+
+```yaml
+healthcheck:
+  test: ["CMD", "node", "-e", "fetch('http://localhost:5173').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+```
+
+Uses Node's built-in `fetch` (no `curl`/`wget` dependency added to the
+image) to confirm the dev server returns a successful response from inside
+the container itself.
+
+## Watching logs
+
+```bash
+docker compose logs -f frontend
+```
+
+## Running the tests
+
+Tests use Vitest + React Testing Library (`src/App.test.tsx`), covering:
+render success, the `Rhino Logging` `h1`, the supporting description, the
+accessible mascot graphic, all five service cards present, every card
+reading `Not connected`, the `VITE_APP_NAME` fallback (and override)
+behaviour, and that no `fetch` call happens on initial render.
+
+Run everything inside a container — no local Node install required:
+
+```bash
+cd services/frontend
+docker run --rm -v "$(pwd)":/app -w /app node:22-slim npm install
+docker run --rm -v "$(pwd)":/app -w /app node:22-slim npm run test
+docker run --rm -v "$(pwd)":/app -w /app node:22-slim npm run build
+```
+
+Or, if you have Node 22+ installed locally:
+
+```bash
+cd services/frontend
+npm install
+npm run test
+npm run build
+```
+
+`npm run build` runs `tsc` (type-check, no emit) followed by `vite build`
+— both must succeed with zero errors.
