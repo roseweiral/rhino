@@ -795,10 +795,12 @@ the same process would collide.
 # data-store
 
 Owns the persistent volume the Parquet dataset lives on: `/data-store`,
-containing `working/`, `parquet/`, and `failed/`. It has no query API or
-engine yet — that's later work. Its job right now is purely to be a
-distinct deployment and storage boundary: `file-intake` and `collector`
-have no access to this volume at all; only `parquet-processor` does.
+containing `working/`, `parquet/`, and `failed/`. It's a distinct
+deployment and storage boundary: `file-intake` and `collector` have no
+access to this volume at all; only `parquet-processor` writes to it.
+data-store itself now also *reads* from it, via the event query engine
+below — writing and querying are still cleanly separated, just within the
+same container (see the read-only mount note there).
 
 On startup it creates all three directories if missing, writes and deletes
 a probe file in each to confirm they're actually writable, logs
@@ -817,6 +819,202 @@ talks to Postgres at all.
 ```bash
 docker compose logs -f data-store
 ```
+
+## Event query engine (DuckDB over Parquet)
+
+`POST /api/events/query` searches the Parquet event dataset directly —
+this is what the frontend's [Query screen](#query-screen) calls. The flow
+is exactly:
+
+```
+React Query screen -> data-store's control server -> DuckDB -> Parquet files
+```
+
+React never talks to PostgreSQL, the data-store filesystem, or DuckDB
+directly, and it never submits arbitrary SQL — every request is a JSON
+body validated against a fixed shape and a small set of allow-lists
+(`app/query_validation.py`), and the only SQL ever executed is one of two
+hardcoded `SELECT` templates built in `app/query_engine.py`.
+
+### Read-only access to the dataset
+
+`parquet-processor` remains the only writer to the Parquet dataset.
+data-store's own container mounts the *same* named volume a second time,
+at a different path, read-only:
+
+```yaml
+volumes:
+  - data_store:/data-store          # existing read-write mount
+  - data_store:/data-store-query:ro # dedicated to the query engine
+```
+
+`PARQUET_QUERY_PATH` (default `/data-store-query/parquet`) points at this
+second mount, so the query engine can never write back into the dataset
+it's reading — enforced by the OS, independent of anything the DuckDB
+connection itself does. Verified for real in this task's full-stack
+check: `touch`ing a file under `/data-store-query` inside the running
+container fails with `Read-only file system`.
+
+Deliberately the *whole volume* is mounted a second time, not just a
+`parquet` subpath — a subpath mount resolves at container-creation time,
+and on a completely fresh volume `parquet/` doesn't exist yet until
+data-store's own startup creates it (the same class of race this project
+hit once already with collector's `archive` subpath mount). The query
+engine already has to tolerate `parquet/` not existing yet regardless,
+since that's exactly what an empty data-store looks like, so there's no
+extra edge case introduced by mounting the volume root instead.
+
+On top of the OS-level read-only mount: every DuckDB connection this
+engine opens is a fresh in-memory catalog (`duckdb.connect(':memory:')`)
+with nothing attached — there is no persistent `.duckdb` file to open in
+read-only mode the way there would be for a normal DuckDB database, so
+"read-only connection" here means the engine's SQL is limited to two
+fixed `SELECT ... FROM read_parquet(...)` templates; no code path in
+`query_engine.py` ever builds or executes `CREATE`/`INSERT`/`COPY`/`ATTACH`.
+
+### Partition pruning
+
+The output dataset is Hive-partitioned by `year=/month=/day=/hour=`. Given
+the requested UTC `start_time`/`end_time`, `resolve_partition_files()`
+computes exactly which hourly partition directories could contain a
+matching row, and globs only those directories for `.parquet` files —
+never the whole dataset. A ten-minute query normally resolves to one, or
+at most two, partition directories. If a directory doesn't exist yet (or
+the whole dataset is empty), the resulting file list is simply empty and
+the query returns `200` with zero rows without ever touching DuckDB.
+
+The resolved file paths (not user input — built only from validated
+datetime integers) are passed into `read_parquet($files, hive_partitioning
+= true)` as a bound parameter, alongside every filter value and the date
+range bounds, all bound the same way. Filter/sort *column names* come only
+from fixed allow-lists (`FILTERABLE_FIELDS`, `SORTABLE_FIELDS`) — never
+interpolated from unchecked client input.
+
+### API contract
+
+```json
+{
+  "start_time": "2026-08-04T15:40:00Z",
+  "end_time": "2026-08-04T15:50:00Z",
+  "filters": {
+    "server_host_name": "db-server-018",
+    "db_user_name": "engineer123"
+  },
+  "page": 1,
+  "page_size": 100,
+  "sort": { "field": "date_time", "direction": "desc" }
+}
+```
+
+```json
+{
+  "generated_at": "2026-08-04T15:50:02Z",
+  "query_duration_ms": 184,
+  "page": 1,
+  "page_size": 100,
+  "total_matching_rows": 2847,
+  "total_pages": 29,
+  "sort": { "field": "date_time", "direction": "desc" },
+  "rows": []
+}
+```
+
+`start_time` is inclusive, `end_time` is exclusive
+(`date_time >= start_time AND date_time < end_time`) — so consecutive
+windows never double-count a row that lands exactly on the boundary.
+Every populated filter combines with `AND`; blank filter values are
+dropped before validation even runs. Every row includes all sixteen
+original CSV fields
+(`date_time`, `server_ip`, `server_host_name`, `ip_address`, `client_ip`,
+`client_host_name`, `server_type`, `source_program`, `database_name`,
+`service_name`, `db_user_name`, `os_user`, `uid_chain`, `sql_verb`,
+`object_name`, `full_sql`) plus lineage fields
+(`event_id`, `source_archive`, `source_filename`, `source_record_number`,
+`batch_id`, `sql_fingerprint`). Timestamps are converted from DuckDB's
+native `datetime` to UTC ISO 8601 with a trailing `Z` at the API boundary
+— the same class of "don't assume the driver's native type is JSON-safe"
+lesson the pipeline-statistics endpoint already had to learn the hard way
+with Postgres's `Decimal`.
+
+```bash
+curl -X POST http://localhost:8084/api/events/query \
+  -H "Content-Type: application/json" \
+  -d '{
+    "start_time": "2026-08-04T15:40:00Z",
+    "end_time": "2026-08-04T15:50:00Z",
+    "filters": {
+      "server_host_name": "db-server-018",
+      "db_user_name": "engineer123"
+    },
+    "page": 1,
+    "page_size": 100,
+    "sort": { "field": "date_time", "direction": "desc" }
+  }'
+```
+
+### Validation and safety
+
+| Rule | Enforced by |
+|---|---|
+| `start_time`/`end_time` mandatory, `start < end` | `query_validation.parse_query_request` |
+| Range capped at `EVENT_QUERY_MAX_RANGE_DAYS` (default `31`) | same |
+| Filter field names from a fixed allow-list; unknown names rejected | same |
+| `page_size` from `{50, 100, 250, 500}`, capped by `EVENT_QUERY_MAX_PAGE_SIZE` | same |
+| Sort field from a fixed allow-list; direction only `asc`/`desc` | same |
+| Query cancelled after `EVENT_QUERY_TIMEOUT_SECONDS` (default `30`) | `query_engine._execute_with_timeout`, via `DuckDBPyConnection.interrupt()` from a watchdog thread |
+
+The frontend independently enforces the same range/page-size rules before
+ever calling the API — purely for immediate feedback. It is not the
+security boundary; every rule above is re-checked server-side regardless
+of what the frontend sent.
+
+On a validation failure the API returns `400` with `{"error": "..."}`; on
+timeout, `504`; on an unexpected DuckDB failure, `500` with a generic
+message — the real DuckDB error (which could otherwise echo back file
+paths or SQL fragments) is logged server-side only, never returned to the
+client.
+
+### Configuration
+
+| Variable | Default | Description |
+|---|---|---|
+| `PARQUET_QUERY_PATH` | `/data-store-query/parquet` | Root of the read-only Parquet mount the query engine reads |
+| `EVENT_QUERY_MAX_RANGE_DAYS` | `31` | Maximum allowed `end_time - start_time` |
+| `EVENT_QUERY_DEFAULT_PAGE_SIZE` | `100` | Page size used when the request omits `page_size` |
+| `EVENT_QUERY_MAX_PAGE_SIZE` | `500` | Also caps which of `{50,100,250,500}` are accepted |
+| `EVENT_QUERY_TIMEOUT_SECONDS` | `30` | Wall-clock budget per request, shared across its count + page queries |
+
+### Logging
+
+```
+2026-08-04T15:50:02Z INFO event_query_received start_time=2026-08-04T15:40:00Z end_time=2026-08-04T15:50:00Z filters=db_user_name,server_host_name page=1 page_size=100 sort_field=date_time sort_direction=desc
+2026-08-04T15:50:02Z INFO event_query_completed start_time=2026-08-04T15:40:00Z end_time=2026-08-04T15:50:00Z filters=db_user_name,server_host_name page=1 page_size=100 matches=2847 returned=100 duration_ms=184
+```
+
+Only *filter field names* are logged, never their values (which could be
+sensitive — a `db_user_name` or `full_sql` value, for instance). Full SQL
+event content is never logged anywhere.
+
+### Running the tests
+
+```bash
+python3 -m venv .venv-data-store
+source .venv-data-store/bin/activate
+pip install -r services/data-store/requirements.txt -r requirements-dev.txt
+pytest services/data-store/tests -v
+```
+
+`tests/test_query_engine.py` is the important one: it writes real Parquet
+files with PyArrow into real Hive-partitioned directories under `tmp_path`
+and runs the actual DuckDB-backed engine against them — including a test
+that plants a corrupt, unopenable file in a partition *outside* the
+requested range to prove pruning genuinely restricts which files DuckDB
+ever sees, not just that filtering happens to hide the extra rows. Fake
+repositories (used everywhere else in this project) would never exercise
+DuckDB's own type conversions or Hive-partition file discovery, which is
+exactly the class of gap that let a Decimal-vs-int mismatch slip past
+mocked tests in the pipeline-statistics feature earlier — the same reason
+this suite insists on real files.
 
 ---
 
@@ -1210,8 +1408,32 @@ its own top-level `app` package.
 The Rhino Logging dashboard — a React + TypeScript + Vite single-page app.
 It polls every backend container's health every 15 seconds and can start
 or stop the three services that have a worker loop, directly from the UI.
-It still does not query PostgreSQL itself, run any business logic, or
-implement auth/navigation/search — those remain separate, later tasks.
+It has one additional screen, [Query](#query-screen), for searching the
+Parquet event dataset. It still does not query PostgreSQL directly, run
+any business logic beyond formatting/validation, or implement
+auth/authorisation — those remain separate, later tasks.
+
+## Routing
+
+Client-side routing via `react-router-dom` (`BrowserRouter` in
+`main.tsx`; `App.tsx` is just a `<Routes>` shell). Two routes:
+
+| Path | Page |
+|---|---|
+| `/` | `pages/HomePage.tsx` — the platform status dashboard (everything described below, up to "Query screen") |
+| `/query` | `pages/QueryPage.tsx` — the event search screen |
+
+Note: `react-router-dom` is pinned to `^7.18.2`, not the newest
+patch-range npm would otherwise resolve to. `npm audit` currently flags
+two disjoint advisory sets for this package: everything below `7.18.2`
+(SSR/RSC XSS, DoS, and a few open-redirect issues, several of which touch
+plain `<Link>`/`useNavigate` usage), and one advisory at `7.18.2` itself
+("RSC Mode CSRF Bypass") with no patched release yet. `7.18.2` was chosen
+deliberately: it has by far the smaller exposure, and its one remaining
+advisory is specifically about React Server Components / framework
+data-mode server actions — a mode this app never uses (plain client-side
+`BrowserRouter`, no loaders, no actions, no RSC). Revisit this pin when a
+release exists above `8.2.0`.
 
 ## Product name
 
@@ -1335,6 +1557,176 @@ integers and ISO 8601 timestamps; only the display layer formats:
 - `formatAge` — `"Xh Ym"` once an hour has passed, `"Ym"` under an hour,
   computed against the browser's current time, used for Processed's
   "oldest still retained" figure.
+
+## Query screen
+
+`/query` (`pages/QueryPage.tsx`) searches the Parquet event dataset via
+data-store's `POST /api/events/query` (see
+[data-store's own docs](#event-query-engine-duckdb-over-parquet) for the
+API contract and DuckDB architecture). Reached from the home page's
+**Query events** button; a **← Back to home** link returns.
+
+### Default search
+
+On open, the form is pre-filled with the last ten minutes (see London
+time below) and the query runs immediately — there is no empty page
+waiting for a first manual submit. Default page size is `100`, default
+sort is `date_time` descending, matching the API's own defaults.
+
+### London local time, UTC underneath
+
+The user always enters and sees times in **Europe/London**. This is
+deliberately *forced* via `Intl.DateTimeFormat`'s `timeZone` option
+throughout `lib/londonTime.ts`, rather than trusting the browser's actual
+local timezone — the task only says the browser is "expected to be"
+London time, and forcing it explicitly keeps behaviour identical (and
+tests deterministic) regardless of what timezone a given machine, CI
+runner, or Docker container actually has configured. London itself moves
+between GMT (UTC+0) and BST (UTC+1) across the year;
+`londonInputsToUtcIso()` resolves the correct offset from Intl's own
+IANA tzdata (a guess-then-recheck pass, so it's still correct right at a
+DST transition) rather than a hardcoded rule.
+
+The frontend converts every submitted start/end into a UTC ISO 8601
+string before calling the API; the API and the Parquet dataset itself
+only ever see UTC. Table cells and the event details view show London
+local time; the details view additionally shows the original UTC
+timestamp, since that's what's actually stored.
+
+### Date range rules
+
+Both a start and end date/time are mandatory. `start` must be earlier
+than `end`, and the range cannot exceed 31 days
+(`EVENT_QUERY_MAX_RANGE_DAYS`, mirrored client-side as `MAX_RANGE_DAYS` in
+`hooks/useEventQuery.ts`). The frontend checks this immediately, before
+even calling the API, purely for fast feedback — the API independently
+re-validates every one of these rules regardless of what the frontend
+sent; the frontend check is not the security boundary.
+
+### Filters
+
+Optional exact-match filters for all fifteen fields the API supports (see
+its own docs for the full list and labels). All populated filters combine
+with `AND`; blanks are never sent. `db_user_name` ("Database user") is
+the engineer-identity filter for this version — deliberately not combined
+with `os_user`/`uid_chain` into one search box; those stay independently
+filterable. **SQL verb** is a `<select>` of the suggested verbs
+(`SELECT`, `INSERT`, `DELETE`, …) rather than free text, one value at a
+time.
+
+The six most commonly used filters — Database user, Server host name,
+Server IP, Database name, SQL verb, Object name — sit directly on the
+form. The remaining nine are under a collapsed native `<details>`
+labelled **More filters**, so the form doesn't default to visually
+overwhelming.
+
+**Search** applies the current form values (including any filter edits)
+and resets to page 1. **Reset** clears every filter, restores the
+ten-minute default range, resets sort/page size to their defaults, resets
+to page 1, and re-runs — mirroring the screen's initial state exactly.
+
+### Pagination and sorting
+
+Server-side pagination; page size is one of `50/100/250/500` (default
+`100`), enforced by the same allow-list the API enforces. Changing the
+date range, a filter, the sort column, or the page size always resets to
+page 1 — only clicking a pagination control changes `page` without
+resetting anything else. Sorting is entirely backend-driven: clicking a
+sortable column header re-issues the query with that `sort.field`/
+`sort.direction`; nothing is ever re-sorted client-side against a partial
+page. Only the seven columns the API allows
+(`date_time`, `server_host_name`, `client_host_name`, `database_name`,
+`db_user_name`, `sql_verb`, `object_name`) render as clickable headers —
+the rest are plain, unsortable `<th>`s.
+
+Pagination-changing actions (page/page-size/sort) replay the **last
+successfully issued** request with just that one field overridden — never
+the live form fields, which may hold filter/date edits the user hasn't
+pressed Search on yet. Only Search and Reset read the live form fields.
+
+### Results table
+
+A wide, Excel-like table (`components/query/ResultsTable.tsx`): sticky
+header row, horizontal scroll, compact row density, alternating row
+backgrounds, a resizable-column drag handle on every header (plain mouse
+event tracking against `<colgroup>` widths — no extra dependency), and
+accessible semantics (`<table>`/`<th scope="col">`, `aria-sort` on sorted
+headers). Default visible columns:
+`date_time`, `server_host_name`, `server_ip`, `client_host_name`,
+`client_ip`, `database_name`, `db_user_name`, `os_user`, `sql_verb`,
+`object_name`, `full_sql`. A **Columns** control
+(`components/query/ColumnsControl.tsx`) shows/hides any of the sixteen
+original fields, including default ones — hiding a column is purely a
+display-layer filter; every row returned by the API always keeps every
+field, so nothing is ever discarded or needs re-fetching when a column is
+toggled back on.
+
+`full_sql` is shown as a shortened preview (`lib/format.ts`'s
+`truncateText`, 80 characters) so one very long statement can't blow out
+a row's height; the complete value is always in the row data and the
+event details view.
+
+Selecting a row (click, or `Enter`/`Space` while it's focused — every row
+is a keyboard-reachable `role="button"`) opens
+`components/query/EventDetailsPanel.tsx`: every original field, the
+complete untruncated SQL in a monospaced `<pre><code>` block, the
+timestamp in both London and UTC, and any lineage fields the API
+returned. It's a real `role="dialog"`/`aria-modal="true"`, dismissible via
+its close button, `Escape`, or (implicitly) by never trapping focus
+outside itself; opening it never issues another backend request, since
+every field it shows was already present in the row the table already
+had. Focus moves to the dialog on open and returns to the previously
+focused element on close.
+
+### Query summary, loading, and errors
+
+Above the table, `components/query/QuerySummary.tsx` shows the matching
+count, the queried range in London time, the current page, and how long
+the query took — e.g. "2,847 matching events / 4 August 2026, 16:40 to
+16:50 / Page 1 of 29 / Query completed in 184 ms". A manual **Refresh**
+re-runs the exact query currently shown.
+
+Unlike pipeline statistics, results **never** auto-refresh on an
+interval — they only change when the user presses Search, Reset,
+Refresh, changes page, page size, or sort. While any of those is in
+flight, Search/Reset/pagination controls disable and a second identical
+request is never issued (the hook no-ops if one is already in flight,
+mirroring `usePipelineStatistics`'s overlap guard). The previous results
+stay visible and usable while a new query runs; if that new query fails,
+the *old* results remain on screen with a distinct "showing results from
+the previous query" warning rather than being blanked or silently
+replaced with something that doesn't match the new filters.
+
+Distinguished error states, all rendered without ever showing a raw
+stack trace or SQL: a client-side validation message (invalid range, no
+API call made at all), a `400` from the API (server-side validation), a
+`504` (query timeout — "please narrow the date range or filters"), a
+network failure (backend unavailable), and any other non-2xx response
+(generic "unexpected server error"). An empty result set (`total_matching_rows: 0`) is rendered as a clear, distinct "No events match this
+query" message — never confused with an error.
+
+### Running the tests
+
+```bash
+cd services/frontend
+docker run --rm -v "$(pwd)":/app -w /app node:22-slim npm run test
+```
+
+Query-screen-specific files: `lib/londonTime.test.ts` (BST/GMT-aware
+conversion, including a midnight-crossing default range),
+`lib/eventsQuery.test.ts` (filter trimming/blank-dropping, and every
+HTTP-status-to-error-kind mapping), and `hooks/useEventQuery.test.ts` (the
+hook is the natural integration point for request building) covering the
+initial auto-query, AND filter combination, blank-filter omission,
+Search/Reset page-reset behaviour, sort toggling,
+validation/timeout/network error states, no auto-refresh, manual refresh,
+and overlapping-request prevention.
+Component-level tests: `QueryForm`, `ResultsTable` (loading/empty/error/
+stale states, truncation, keyboard row selection, sortable-vs-plain
+headers), `ColumnsControl`, `PaginationControls`, `EventDetailsPanel`
+(dialog semantics, Escape/close, all fields, London+UTC), `QuerySummary`.
+`pages/QueryPage.test.tsx` and `App.test.tsx` cover the screen wired
+together end-to-end, including routing from the home page.
 
 ## Accessibility
 

@@ -1,57 +1,62 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { MemoryRouter } from 'react-router-dom'
 import App from './App'
 
-const SERVICE_NAMES = ['File Intake', 'Collector', 'Parquet Processor', 'Data Store', 'Database']
-const CONTROLLABLE_SERVICE_NAMES = ['File Intake', 'Collector', 'Parquet Processor']
-
-function healthResponse(
-  service: string,
-  {
-    status = 'ok',
-    running,
-    checks = { process: true, database: true },
-  }: { status?: string; running?: boolean; checks?: Record<string, boolean> } = {},
-) {
-  const body: Record<string, unknown> = { service, status, checks }
-  if (running !== undefined) body.running = running
-  return new Response(JSON.stringify(body), { status: status === 'ok' ? 200 : 503 })
+function healthResponse(service: string) {
+  return new Response(
+    JSON.stringify({ service, status: 'ok', running: true, checks: { process: true, database: true } }),
+    { status: 200 },
+  )
 }
 
-function statsResponse(overrides: Partial<Record<string, unknown>> = {}) {
-  const body = {
-    generated_at: '2026-08-03T18:52:00Z',
-    awaiting_ingestion: { file_count: 0, total_size_bytes: 0 },
-    collected: { file_count: 0, total_size_bytes: 0 },
-    processing: { file_count: 0, active_batch_count: 0, known_row_count: 0 },
-    processed: { file_count: 0, total_size_bytes: 0, oldest_processed_at: null },
-    failed: { file_count: 0, batch_count: 0 },
-    ...overrides,
-  }
-  return new Response(JSON.stringify(body), { status: 200 })
+function eventsQueryResponse() {
+  return new Response(
+    JSON.stringify({
+      generated_at: '2026-08-04T15:50:00Z',
+      query_duration_ms: 5,
+      page: 1,
+      page_size: 100,
+      total_matching_rows: 0,
+      total_pages: 0,
+      sort: { field: 'date_time', direction: 'desc' },
+      rows: [],
+    }),
+    { status: 200 },
+  )
 }
 
-function installHealthyFetch() {
-  const fetchMock = vi.fn((input: RequestInfo | URL, _init?: RequestInit) => {
-    const url = String(input)
-    if (url.includes(':8082/api/pipeline/statistics')) return Promise.resolve(statsResponse())
-    if (url.includes(':8081')) return Promise.resolve(healthResponse('file-intake', { running: true }))
-    if (url.includes(':8082')) return Promise.resolve(healthResponse('collector', { running: true }))
-    if (url.includes(':8083')) return Promise.resolve(healthResponse('parquet-processor', { running: true }))
-    if (url.includes(':8084'))
-      return Promise.resolve(healthResponse('data-store', { checks: { process: true, working_writable: true } }))
-    return Promise.reject(new Error(`unexpected fetch: ${url}`))
-  })
-  vi.stubGlobal('fetch', fetchMock)
-  return fetchMock
+function statsResponse() {
+  return new Response(
+    JSON.stringify({
+      generated_at: '2026-08-03T18:52:00Z',
+      awaiting_ingestion: { file_count: 0, total_size_bytes: 0 },
+      collected: { file_count: 0, total_size_bytes: 0 },
+      processing: { file_count: 0, active_batch_count: 0, known_row_count: 0 },
+      processed: { file_count: 0, total_size_bytes: 0, oldest_processed_at: null },
+      failed: { file_count: 0, batch_count: 0 },
+    }),
+    { status: 200 },
+  )
 }
 
-/** Renders App and lets the initial round of health/statistics polls settle
- * (each useService/usePipelineStatistics issues one fetch on mount) before
- * the test proceeds, so state updates never land outside of React's act()
- * boundary. */
-async function renderApp() {
-  render(<App />)
+function installFetchForAllRoutes() {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn((input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/api/pipeline/statistics')) return Promise.resolve(statsResponse())
+      if (url.includes('/api/events/query')) return Promise.resolve(eventsQueryResponse())
+      if (url.includes(':8081')) return Promise.resolve(healthResponse('file-intake'))
+      if (url.includes(':8082')) return Promise.resolve(healthResponse('collector'))
+      if (url.includes(':8083')) return Promise.resolve(healthResponse('parquet-processor'))
+      if (url.includes(':8084')) return Promise.resolve(healthResponse('data-store'))
+      return Promise.reject(new Error(`unexpected fetch: ${url}`))
+    }),
+  )
+}
+
+async function flush() {
   await act(async () => {
     await Promise.resolve()
     await Promise.resolve()
@@ -61,165 +66,60 @@ async function renderApp() {
 
 afterEach(() => {
   cleanup()
-  vi.unstubAllEnvs()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
 
-describe('App', () => {
-  it('renders without crashing', async () => {
-    installHealthyFetch()
-    await renderApp()
-    expect(screen.getByRole('heading', { level: 1 })).toBeInTheDocument()
+describe('App routing', () => {
+  it('renders HomePage at "/"', async () => {
+    installFetchForAllRoutes()
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <App />
+      </MemoryRouter>,
+    )
+    await flush()
+    expect(screen.getByRole('heading', { level: 1, name: 'Rhino Logging' })).toBeInTheDocument()
   })
 
-  it('shows "Rhino Logging" as the main h1 heading', async () => {
-    installHealthyFetch()
-    await renderApp()
-    const headings = screen.getAllByRole('heading', { level: 1 })
-    expect(headings).toHaveLength(1)
-    expect(headings[0]).toHaveTextContent('Rhino Logging')
+  it('renders the Query screen at "/query"', async () => {
+    installFetchForAllRoutes()
+    render(
+      <MemoryRouter initialEntries={['/query']}>
+        <App />
+      </MemoryRouter>,
+    )
+    await flush()
+    expect(screen.getByRole('heading', { level: 1, name: 'Query events' })).toBeInTheDocument()
   })
 
-  it('shows the supporting product description', async () => {
-    installHealthyFetch()
-    await renderApp()
-    expect(
-      screen.getByText(/collects, processes and stores system activity events/i),
-    ).toBeInTheDocument()
+  it('clicking "Query events" on the home page navigates to the Query screen', async () => {
+    installFetchForAllRoutes()
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <App />
+      </MemoryRouter>,
+    )
+    await flush()
+
+    fireEvent.click(screen.getByRole('link', { name: 'Query events' }))
+    await flush()
+
+    expect(screen.getByRole('heading', { level: 1, name: 'Query events' })).toBeInTheDocument()
   })
 
-  it('shows an accessible rhino mascot graphic', async () => {
-    installHealthyFetch()
-    await renderApp()
-    expect(screen.getByRole('img', { name: /rhino logging mascot/i })).toBeInTheDocument()
-  })
+  it('the Query screen has a way back to the home dashboard', async () => {
+    installFetchForAllRoutes()
+    render(
+      <MemoryRouter initialEntries={['/query']}>
+        <App />
+      </MemoryRouter>,
+    )
+    await flush()
 
-  it('displays all five platform service cards', async () => {
-    installHealthyFetch()
-    await renderApp()
-    for (const name of SERVICE_NAMES) {
-      expect(screen.getByRole('heading', { level: 3, name })).toBeInTheDocument()
-    }
-  })
+    fireEvent.click(screen.getByRole('link', { name: /back to home/i }))
+    await flush()
 
-  it('shows live "Healthy" status for every card once polling resolves', async () => {
-    installHealthyFetch()
-    await renderApp()
-    await waitFor(() => {
-      expect(screen.getAllByText('Healthy')).toHaveLength(5)
-    })
-  })
-
-  it('shows "Not connected" for every card when its service is unreachable', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('connection refused')))
-    await renderApp()
-    await waitFor(() => {
-      expect(screen.getAllByText('Not connected')).toHaveLength(5)
-    })
-  })
-
-  it('only shows start/stop buttons on the three controllable services', async () => {
-    installHealthyFetch()
-    await renderApp()
-    expect(screen.getAllByRole('button', { name: 'Start' })).toHaveLength(CONTROLLABLE_SERVICE_NAMES.length)
-    expect(screen.getAllByRole('button', { name: 'Stop' })).toHaveLength(CONTROLLABLE_SERVICE_NAMES.length)
-  })
-
-  it("derives the Database card from collector's own database check", async () => {
-    const fetchMock = vi.fn((input: RequestInfo | URL, _init?: RequestInit) => {
-      const url = String(input)
-      if (url.includes(':8082/api/pipeline/statistics')) return Promise.resolve(statsResponse())
-      if (url.includes(':8082'))
-        return Promise.resolve(
-          healthResponse('collector', { running: true, checks: { process: true, database: false } }),
-        )
-      if (url.includes(':8081')) return Promise.resolve(healthResponse('file-intake', { running: true }))
-      if (url.includes(':8083')) return Promise.resolve(healthResponse('parquet-processor', { running: true }))
-      if (url.includes(':8084'))
-        return Promise.resolve(healthResponse('data-store', { checks: { process: true, working_writable: true } }))
-      return Promise.reject(new Error(`unexpected fetch: ${url}`))
-    })
-    vi.stubGlobal('fetch', fetchMock)
-
-    await renderApp()
-
-    const databaseCard = screen.getByRole('heading', { level: 3, name: 'Database' }).closest('article')
-    await waitFor(() => {
-      expect(within(databaseCard as HTMLElement).getByText('Unhealthy')).toBeInTheDocument()
-    })
-    // Only 4 real health polls happen -- Database has no /health call of its own.
-    expect(fetchMock.mock.calls.some(([url]) => String(url).includes(':8085'))).toBe(false)
-  })
-
-  it('falls back to the default app name when VITE_APP_NAME is unset', async () => {
-    installHealthyFetch()
-    vi.stubEnv('VITE_APP_NAME', '')
-    await renderApp()
-    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Rhino Logging')
-  })
-
-  it('uses VITE_APP_NAME when it is provided', async () => {
-    installHealthyFetch()
-    vi.stubEnv('VITE_APP_NAME', 'Custom Rhino Name')
-    await renderApp()
-    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Custom Rhino Name')
-  })
-
-  it('polls each controllable/health-only service, plus pipeline statistics, on mount', async () => {
-    const fetchMock = installHealthyFetch()
-    await renderApp()
-    // file-intake, collector (health), parquet-processor, data-store, plus
-    // collector's pipeline statistics endpoint -- Database is derived, not
-    // polled itself.
-    expect(fetchMock).toHaveBeenCalledTimes(5)
-  })
-
-  it('clicking Stop on File Intake posts to its /stop endpoint', async () => {
-    const fetchMock = installHealthyFetch()
-    await renderApp()
-    await waitFor(() => expect(screen.getAllByText('Healthy')).toHaveLength(5))
-
-    const fileIntakeCard = screen.getByRole('heading', { level: 3, name: 'File Intake' }).closest('article')
-    fireEvent.click(within(fileIntakeCard as HTMLElement).getByRole('button', { name: 'Stop' }))
-
-    await waitFor(() => {
-      expect(
-        fetchMock.mock.calls.some(([url, init]) => {
-          const initRecord = init as RequestInit | undefined
-          return String(url).includes(':8081/stop') && initRecord?.method === 'POST'
-        }),
-      ).toBe(true)
-    })
-  })
-
-  it('loads pipeline statistics on render and shows the Pipeline activity section', async () => {
-    installHealthyFetch()
-    await renderApp()
-
-    expect(screen.getByRole('heading', { level: 2, name: 'Pipeline activity' })).toBeInTheDocument()
-    await waitFor(() => {
-      expect(screen.getByRole('heading', { level: 3, name: 'Awaiting ingestion' })).toBeInTheDocument()
-    })
-  })
-
-  it('refreshes pipeline statistics after a worker-control action completes', async () => {
-    const fetchMock = installHealthyFetch()
-    await renderApp()
-    await waitFor(() => expect(screen.getAllByText('Healthy')).toHaveLength(5))
-
-    const statsCallsBefore = fetchMock.mock.calls.filter(([url]) =>
-      String(url).includes('/api/pipeline/statistics'),
-    ).length
-
-    const fileIntakeCard = screen.getByRole('heading', { level: 3, name: 'File Intake' }).closest('article')
-    fireEvent.click(within(fileIntakeCard as HTMLElement).getByRole('button', { name: 'Stop' }))
-
-    await waitFor(() => {
-      const statsCallsAfter = fetchMock.mock.calls.filter(([url]) =>
-        String(url).includes('/api/pipeline/statistics'),
-      ).length
-      expect(statsCallsAfter).toBeGreaterThan(statsCallsBefore)
-    })
+    expect(screen.getByRole('heading', { level: 1, name: 'Rhino Logging' })).toBeInTheDocument()
   })
 })

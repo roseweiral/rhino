@@ -1,1 +1,2 @@
 pytest>=8.0
+pyarrow>=17.0

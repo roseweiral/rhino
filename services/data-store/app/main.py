@@ -5,6 +5,7 @@ import sys
 import time
 import uuid
 
+from app import config
 from app import control_server
 
 logger = logging.getLogger("data-store")
@@ -66,28 +67,34 @@ def is_writable(directory: str) -> bool:
 
 
 def main() -> None:
-    log_level = os.environ.get("LOG_LEVEL", "INFO").upper()
-    setup_logging(log_level)
-
-    root = os.environ.get("DATA_STORE_ROOT", "/data-store")
+    cfg = config.from_env()
+    setup_logging(cfg.log_level)
 
     logger.info("Data Store Service starting...")
-    working, parquet, failed = ensure_directories(root)
+    working, parquet, failed = ensure_directories(cfg.data_store_root)
     logger.info("Working directory : %s", working)
     logger.info("Parquet directory : %s", parquet)
     logger.info("Failed directory  : %s", failed)
 
     for directory in (working, parquet, failed):
         validate_writable(directory)
-    logger.info("data_store_ready root=%s", root)
+    logger.info("data_store_ready root=%s", cfg.data_store_root)
+    logger.info(
+        "event_query_engine_ready parquet_query_path=%s max_range_days=%s "
+        "default_page_size=%s max_page_size=%s timeout_seconds=%s",
+        cfg.parquet_query_path,
+        cfg.event_query_max_range_days,
+        cfg.event_query_default_page_size,
+        cfg.event_query_max_page_size,
+        cfg.event_query_timeout_seconds,
+    )
 
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 
-    control_port = int(os.environ.get("DATA_STORE_CONTROL_PORT", 8084))
     control_server.start_server(
         host="0.0.0.0",
-        port=control_port,
+        port=cfg.control_port,
         service_name=SERVICE_NAME,
         health_check_fn=lambda: {
             "process": True,
@@ -95,6 +102,7 @@ def main() -> None:
             "parquet_writable": is_writable(parquet),
             "failed_writable": is_writable(failed),
         },
+        event_query_config=cfg,
     )
 
     while _should_continue():

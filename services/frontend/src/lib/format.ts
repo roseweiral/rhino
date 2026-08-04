@@ -34,3 +34,11 @@ export function formatAge(isoTimestamp: string, now: Date = new Date()): string 
 
   return hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`
 }
+
+/** Shortens long text for a table cell preview, e.g. long SQL statements --
+ * the full, untruncated value stays available in the data itself (and in
+ * the event details view); this only affects what's rendered inline. */
+export function truncateText(value: string, maxLength = 80): string {
+  if (value.length <= maxLength) return value
+  return `${value.slice(0, maxLength)}…`
+}

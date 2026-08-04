@@ -74,6 +74,14 @@ services:
       - "${DATA_STORE_CONTROL_PORT:-8084}:8084"
     volumes:
       - data_store:/data-store
+      # Second, read-only mount of the whole volume, dedicated to the event
+      # query engine. Deliberately the volume root (not a `parquet`
+      # subpath) so it can never race the volume's first-ever creation the
+      # way a subpath mount would on a brand new volume (see collector's
+      # archive mount note below for the same class of bug found earlier);
+      # the query engine already has to tolerate parquet/ not existing yet
+      # regardless, since that's also what an empty data-store looks like.
+      - data_store:/data-store-query:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8084/health', timeout=2)"]
       interval: 5s
