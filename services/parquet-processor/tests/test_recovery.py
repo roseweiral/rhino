@@ -70,6 +70,25 @@ def test_completed_batches_are_never_touched(tmp_path):
     assert repo.get_batch("batch-done").batch_status == "completed"
 
 
+def test_recovery_reverts_released_sources_to_collected_in_ingested_files(tmp_path):
+    repo = FakeParquetRepository()
+    now = datetime.now(timezone.utc)
+    old_start = now - timedelta(minutes=45)
+
+    repo.seed_ingested_file("events_a.tgz", 1, now)
+    repo.mark_source_claimed_in_ingested_files("events_a.tgz")
+    assert repo.get_lifecycle_status("events_a.tgz") == "processing"
+
+    batch_db_id = repo.create_batch("batch-old", schema_version=1)
+    repo.mark_batch_processing(batch_db_id, old_start)
+    repo.claim_source(batch_db_id, None, "events_a.tgz", "events_a.csv", "/x", 100, 10)
+
+    cfg = FakeConfig(data_store_working_directory=str(tmp_path / "working"))
+    recover_stale_batches(cfg, repo, now=now)
+
+    assert repo.get_lifecycle_status("events_a.tgz") == "collected"
+
+
 def test_recovery_leaves_final_parquet_outputs_alone(tmp_path):
     """Recovery must never delete already-committed final Parquet files --
     only the working directory (temporary artefacts) is removed."""

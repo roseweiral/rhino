@@ -85,6 +85,7 @@ def main() -> None:
         health_check_fn=lambda: {"process": True, "database": repository.ping()},
         running_event=running_event,
         repository=repository,
+        stats_provider=repository.get_pipeline_statistics,
     )
 
     collector = Collector(cfg, repository)

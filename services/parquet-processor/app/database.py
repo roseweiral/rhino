@@ -85,8 +85,26 @@ class ParquetRepository:
     def mark_parquet_completed(self, filename: str, when) -> None:
         with self._connection.cursor() as cursor:
             cursor.execute(
-                "UPDATE ingested_files SET parquet_completed_at = %s WHERE filename = %s",
+                "UPDATE ingested_files SET parquet_completed_at = %s, lifecycle_status = 'processed' WHERE filename = %s",
                 (when, filename),
+            )
+
+    def mark_source_claimed_in_ingested_files(self, filename: str) -> None:
+        """Mirrors the claim into ingested_files.lifecycle_status so a
+        single-table scan of ingested_files can answer 'what stage is this
+        source in' without joining parquet_batch_sources. The authoritative
+        record of the claim itself is still parquet_batch_sources."""
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE ingested_files SET lifecycle_status = 'processing' WHERE filename = %s",
+                (filename,),
+            )
+
+    def mark_source_failed_in_ingested_files(self, filename: str, failure_message: str) -> None:
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE ingested_files SET lifecycle_status = 'failed', failure_message = %s WHERE filename = %s",
+                (failure_message, filename),
             )
 
     # -- health / service control --------------------------------------------------------
@@ -291,10 +309,28 @@ class ParquetRepository:
 
     def release_source(self, source_id: int) -> None:
         """Un-claims a source (used on batch rollback for sources not
-        responsible for the failure) by deleting its claim row entirely, so
-        it is immediately eligible to be claimed again by a future batch."""
+        responsible for the failure, and on startup recovery of a stale
+        batch) by deleting its claim row entirely, so it is immediately
+        eligible to be claimed again by a future batch.
+
+        Also reverts ingested_files.lifecycle_status back to 'collected'
+        for that filename -- bundled in here, rather than left to every
+        caller to remember, so both the live-rollback path (batch_processor)
+        and the startup-recovery path (recovery.py) get this for free.
+        Guarded on the source still being 'processing' so we never
+        clobber some other, unrelated state transition.
+        """
         with self._connection.cursor() as cursor:
-            cursor.execute("DELETE FROM parquet_batch_sources WHERE id = %s", (source_id,))
+            cursor.execute(
+                "DELETE FROM parquet_batch_sources WHERE id = %s RETURNING source_archive", (source_id,)
+            )
+            row = cursor.fetchone()
+            if row is not None:
+                cursor.execute(
+                    "UPDATE ingested_files SET lifecycle_status = 'collected' "
+                    "WHERE filename = %s AND lifecycle_status = 'processing'",
+                    (row[0],),
+                )
 
     def list_sources_for_batch(self, batch_db_id: int):
         with self._connection.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cursor:

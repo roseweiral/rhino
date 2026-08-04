@@ -1,12 +1,69 @@
 import logging
 import time
+from datetime import datetime, timezone
 
 import psycopg2
 import psycopg2.extras
 
-from app.models import IngestedFile
+from app.models import (
+    FailedStageStats,
+    IngestedFile,
+    PipelineStageStats,
+    PipelineStatistics,
+    ProcessedStageStats,
+    ProcessingStageStats,
+)
 
 logger = logging.getLogger("collector.database")
+
+# One statement, one round trip: under Postgres's MVCC a single SELECT
+# always sees one consistent snapshot, even though the connection runs in
+# autocommit mode -- this is what "one logically consistent snapshot"
+# actually requires here, not an explicit transaction wrapper.
+_PIPELINE_STATISTICS_QUERY = """
+WITH lifecycle_counts AS (
+    SELECT
+        lifecycle_status,
+        COUNT(*) AS file_count,
+        COALESCE(SUM(size_bytes), 0) AS archive_size_bytes,
+        COALESCE(SUM(csv_size_bytes), 0) AS csv_size_bytes,
+        MIN(parquet_completed_at) AS oldest_processed_at
+    FROM ingested_files
+    GROUP BY lifecycle_status
+),
+processing_agg AS (
+    SELECT
+        COUNT(DISTINCT pbs.id) AS file_count,
+        COUNT(DISTINCT pb.id) AS active_batch_count,
+        COALESCE(SUM(pbs.source_row_count), 0) AS known_row_count
+    FROM parquet_batch_sources pbs
+    JOIN parquet_batches pb ON pb.id = pbs.parquet_batch_id
+    WHERE pb.batch_status IN ('forming', 'ready', 'processing')
+),
+failed_batches AS (
+    SELECT COUNT(*) AS batch_count FROM parquet_batches WHERE batch_status = 'failed'
+)
+SELECT
+    COALESCE((SELECT SUM(file_count) FROM lifecycle_counts
+              WHERE lifecycle_status IN ('identified', 'stability_check')), 0) AS awaiting_ingestion_file_count,
+    COALESCE((SELECT SUM(archive_size_bytes) FROM lifecycle_counts
+              WHERE lifecycle_status IN ('identified', 'stability_check')), 0) AS awaiting_ingestion_size_bytes,
+    COALESCE((SELECT SUM(file_count) FROM lifecycle_counts
+              WHERE lifecycle_status IN ('collected', 'waiting_for_batch')), 0) AS collected_file_count,
+    COALESCE((SELECT SUM(archive_size_bytes + csv_size_bytes) FROM lifecycle_counts
+              WHERE lifecycle_status IN ('collected', 'waiting_for_batch')), 0) AS collected_size_bytes,
+    COALESCE((SELECT file_count FROM processing_agg), 0) AS processing_file_count,
+    COALESCE((SELECT active_batch_count FROM processing_agg), 0) AS processing_active_batch_count,
+    COALESCE((SELECT known_row_count FROM processing_agg), 0) AS processing_known_row_count,
+    COALESCE((SELECT SUM(file_count) FROM lifecycle_counts
+              WHERE lifecycle_status = 'processed'), 0) AS processed_file_count,
+    COALESCE((SELECT SUM(archive_size_bytes + csv_size_bytes) FROM lifecycle_counts
+              WHERE lifecycle_status = 'processed'), 0) AS processed_size_bytes,
+    (SELECT MIN(oldest_processed_at) FROM lifecycle_counts WHERE lifecycle_status = 'processed') AS processed_oldest_at,
+    COALESCE((SELECT SUM(file_count) FROM lifecycle_counts
+              WHERE lifecycle_status = 'failed'), 0) AS failed_file_count,
+    COALESCE((SELECT batch_count FROM failed_batches), 0) AS failed_batch_count
+"""
 
 
 def connect_with_retry(config, should_continue=lambda: True, sleep_func=time.sleep, connect_func=None):
@@ -56,7 +113,11 @@ class PostgresFileRepository:
         self._connection = connection
 
     def insert_identified_file(self, filename: str, size_bytes: int, identified_on) -> bool:
-        """Returns True if a new row was inserted, False if filename already existed."""
+        """Returns True if a new row was inserted, False if filename already existed.
+
+        lifecycle_status defaults to 'identified' via the column default --
+        no need to set it explicitly here.
+        """
         with self._connection.cursor() as cursor:
             cursor.execute(
                 """
@@ -75,7 +136,8 @@ class PostgresFileRepository:
                 """
                 SELECT id, date_time, filename, identified_on_file_intake, size_bytes,
                        confirmed_not_growing, uncompressed_at, deleted_from_processed_at,
-                       deleted_from_archive_at, parquet_completed_at
+                       deleted_from_archive_at, parquet_completed_at, lifecycle_status,
+                       failure_message, csv_size_bytes
                 FROM ingested_files
                 WHERE filename = %s
                 """,
@@ -93,6 +155,13 @@ class PostgresFileRepository:
                 (size_bytes, filename),
             )
 
+    def mark_stability_check_started(self, filename: str) -> None:
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE ingested_files SET lifecycle_status = 'stability_check' WHERE filename = %s",
+                (filename,),
+            )
+
     def mark_stable(self, filename: str, size_bytes: int) -> None:
         with self._connection.cursor() as cursor:
             cursor.execute(
@@ -100,17 +169,38 @@ class PostgresFileRepository:
                 (size_bytes, filename),
             )
 
-    def mark_uncompressed(self, filename: str, when) -> None:
+    def mark_collected(self, filename: str, csv_size_bytes: int, when) -> None:
+        """The file has been successfully copied and extracted -- its CSV is
+        now sitting in processing/, ready to be claimed by a batch."""
         with self._connection.cursor() as cursor:
             cursor.execute(
-                "UPDATE ingested_files SET uncompressed_at = %s WHERE filename = %s",
-                (when, filename),
+                """
+                UPDATE ingested_files
+                SET uncompressed_at = %s, csv_size_bytes = %s, lifecycle_status = 'collected'
+                WHERE filename = %s
+                """,
+                (when, csv_size_bytes, filename),
+            )
+
+    def mark_collection_failed(self, filename: str, failure_message: str) -> None:
+        """Terminal state: the collector will not retry this file again.
+        Used for deterministic, content-based failures (invalid/unsafe
+        archive, extraction failure) where retrying the exact same bytes
+        would just fail the same way forever."""
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE ingested_files SET lifecycle_status = 'failed', failure_message = %s WHERE filename = %s",
+                (failure_message, filename),
             )
 
     def mark_deleted_from_processed(self, filename: str, when) -> None:
         with self._connection.cursor() as cursor:
             cursor.execute(
-                "UPDATE ingested_files SET deleted_from_processed_at = %s WHERE filename = %s",
+                """
+                UPDATE ingested_files
+                SET deleted_from_processed_at = %s, lifecycle_status = 'retention_deleted'
+                WHERE filename = %s
+                """,
                 (when, filename),
             )
 
@@ -120,6 +210,39 @@ class PostgresFileRepository:
                 "UPDATE ingested_files SET deleted_from_archive_at = %s WHERE filename = %s",
                 (when, filename),
             )
+
+    # -- pipeline statistics --------------------------------------------------------------
+
+    def get_pipeline_statistics(self) -> PipelineStatistics:
+        with self._connection.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cursor:
+            cursor.execute(_PIPELINE_STATISTICS_QUERY)
+            row = cursor.fetchone()
+
+        return PipelineStatistics(
+            generated_at=datetime.now(timezone.utc),
+            awaiting_ingestion=PipelineStageStats(
+                file_count=int(row["awaiting_ingestion_file_count"]),
+                total_size_bytes=int(row["awaiting_ingestion_size_bytes"]),
+            ),
+            collected=PipelineStageStats(
+                file_count=int(row["collected_file_count"]),
+                total_size_bytes=int(row["collected_size_bytes"]),
+            ),
+            processing=ProcessingStageStats(
+                file_count=int(row["processing_file_count"]),
+                active_batch_count=int(row["processing_active_batch_count"]),
+                known_row_count=int(row["processing_known_row_count"]),
+            ),
+            processed=ProcessedStageStats(
+                file_count=int(row["processed_file_count"]),
+                total_size_bytes=int(row["processed_size_bytes"]),
+                oldest_processed_at=row["processed_oldest_at"],
+            ),
+            failed=FailedStageStats(
+                file_count=int(row["failed_file_count"]),
+                batch_count=int(row["failed_batch_count"]),
+            ),
+        )
 
     # -- health / service control --------------------------------------------------------
 

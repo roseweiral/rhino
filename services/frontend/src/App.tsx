@@ -1,6 +1,8 @@
 import Header from './components/Header'
+import PipelineStatsSection from './components/PipelineStatsSection'
 import StatusCard from './components/StatusCard'
-import { HEALTH_POLL_INTERVAL_MS, SERVICE_PORTS } from './config'
+import { HEALTH_POLL_INTERVAL_MS, PIPELINE_STATS_REFRESH_INTERVAL_MS, SERVICE_PORTS } from './config'
+import { usePipelineStatistics } from './hooks/usePipelineStatistics'
 import { useService } from './hooks/useService'
 import { buildServiceBaseUrl } from './lib/api'
 import { deriveDatabaseState } from './lib/deriveDatabaseState'
@@ -19,6 +21,20 @@ export default function App() {
   const dataStore = useService(buildServiceBaseUrl(SERVICE_PORTS.dataStore), HEALTH_POLL_INTERVAL_MS)
   const databaseState = deriveDatabaseState(collector.state)
 
+  // The statistics endpoint lives on collector (it owns ingested_files) --
+  // see README. PostgreSQL and this API remain authoritative: worker
+  // control actions never optimistically adjust these numbers in React,
+  // they just trigger a real refresh once the action has completed.
+  const pipelineStats = usePipelineStatistics(
+    buildServiceBaseUrl(SERVICE_PORTS.collector),
+    PIPELINE_STATS_REFRESH_INTERVAL_MS,
+  )
+
+  async function withStatsRefresh(action: () => Promise<void>) {
+    await action()
+    pipelineStats.refresh()
+  }
+
   return (
     <div className="app">
       <Header appName={appName} />
@@ -36,28 +52,29 @@ export default function App() {
             state={fileIntake.state}
             controllable
             actionPending={fileIntake.actionPending}
-            onStart={fileIntake.start}
-            onStop={fileIntake.stop}
+            onStart={() => withStatsRefresh(fileIntake.start)}
+            onStop={() => withStatsRefresh(fileIntake.stop)}
           />
           <StatusCard
             name="Collector"
             state={collector.state}
             controllable
             actionPending={collector.actionPending}
-            onStart={collector.start}
-            onStop={collector.stop}
+            onStart={() => withStatsRefresh(collector.start)}
+            onStop={() => withStatsRefresh(collector.stop)}
           />
           <StatusCard
             name="Parquet Processor"
             state={parquetProcessor.state}
             controllable
             actionPending={parquetProcessor.actionPending}
-            onStart={parquetProcessor.start}
-            onStop={parquetProcessor.stop}
+            onStart={() => withStatsRefresh(parquetProcessor.start)}
+            onStop={() => withStatsRefresh(parquetProcessor.stop)}
           />
           <StatusCard name="Data Store" state={dataStore.state} />
           <StatusCard name="Database" state={databaseState} />
         </section>
+        <PipelineStatsSection stats={pipelineStats} />
       </main>
     </div>
   )

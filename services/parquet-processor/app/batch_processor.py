@@ -239,6 +239,7 @@ def _claim_sources(repository, batch_db_id, candidates):
             logger.info("source_claim_lost filename=%s", candidate.source_filename)
             continue
 
+        repository.mark_source_claimed_in_ingested_files(candidate.source_archive)
         claimed.append(
             ClaimedSource(
                 candidate=candidate,
@@ -354,11 +355,14 @@ def _rollback(config, repository, batch_id, batch_db_id, working_dir, claimed, r
 
     if responsible_source is not None:
         repository.mark_source_failed(responsible_source.source_db_id, error_row_number, error_message, now)
+        repository.mark_source_failed_in_ingested_files(responsible_source.candidate.source_archive, error_message)
         _quarantine_failed_source(config, batch_id, responsible_source.candidate, error_row_number, error_message, now)
 
     for claimed_source in claimed:
         if responsible_source is not None and claimed_source.source_db_id == responsible_source.source_db_id:
             continue
+        # release_source() also reverts this source's ingested_files
+        # lifecycle_status back to 'collected' -- see database.py.
         repository.release_source(claimed_source.source_db_id)
 
     shutil.rmtree(working_dir, ignore_errors=True)

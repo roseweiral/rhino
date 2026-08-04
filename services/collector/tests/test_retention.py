@@ -123,7 +123,7 @@ def test_archive_file_deleted_once_old_and_uncompressed(tmp_path):
     now = time.time()
     repo = FakeFileRepository()
     repo.insert_identified_file("events_c.tgz", size_bytes=10, identified_on=datetime.now(timezone.utc))
-    repo.mark_uncompressed("events_c.tgz", datetime.now(timezone.utc))
+    repo.mark_collected("events_c.tgz", csv_size_bytes=20, when=datetime.now(timezone.utc))
     old_file = tmp_path / "events_c.tgz"
     _touch(old_file, age_seconds=10 * 3600, now=now)
 
@@ -138,7 +138,7 @@ def test_archive_file_retained_if_uncompressed_but_recent(tmp_path):
     now = time.time()
     repo = FakeFileRepository()
     repo.insert_identified_file("events_d.tgz", size_bytes=10, identified_on=datetime.now(timezone.utc))
-    repo.mark_uncompressed("events_d.tgz", datetime.now(timezone.utc))
+    repo.mark_collected("events_d.tgz", csv_size_bytes=20, when=datetime.now(timezone.utc))
     recent_file = tmp_path / "events_d.tgz"
     _touch(recent_file, age_seconds=30 * 60, now=now)
 

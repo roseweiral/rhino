@@ -15,6 +15,45 @@ class IngestedFile:
     deleted_from_processed_at: Optional[datetime] = None
     deleted_from_archive_at: Optional[datetime] = None
     parquet_completed_at: Optional[datetime] = None
+    lifecycle_status: str = "identified"
+    failure_message: Optional[str] = None
+    csv_size_bytes: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class PipelineStageStats:
+    file_count: int
+    total_size_bytes: int = 0
+
+
+@dataclass(frozen=True)
+class ProcessingStageStats:
+    file_count: int
+    active_batch_count: int
+    known_row_count: int
+
+
+@dataclass(frozen=True)
+class ProcessedStageStats:
+    file_count: int
+    total_size_bytes: int
+    oldest_processed_at: Optional[datetime]
+
+
+@dataclass(frozen=True)
+class FailedStageStats:
+    file_count: int
+    batch_count: int
+
+
+@dataclass(frozen=True)
+class PipelineStatistics:
+    generated_at: datetime
+    awaiting_ingestion: PipelineStageStats
+    collected: PipelineStageStats
+    processing: ProcessingStageStats
+    processed: ProcessedStageStats
+    failed: FailedStageStats
 
 
 @dataclass

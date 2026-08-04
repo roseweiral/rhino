@@ -12,3 +12,6 @@ export const SERVICE_PORTS = {
   parquetProcessor: envPort('VITE_PARQUET_PROCESSOR_PORT', 8083),
   dataStore: envPort('VITE_DATA_STORE_PORT', 8084),
 } as const
+
+const pipelineStatsRefreshSeconds = envPort('VITE_PIPELINE_STATS_REFRESH_SECONDS', 10)
+export const PIPELINE_STATS_REFRESH_INTERVAL_MS = pipelineStatsRefreshSeconds * 1000

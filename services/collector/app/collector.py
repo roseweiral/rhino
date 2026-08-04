@@ -59,6 +59,11 @@ class Collector:
             return
 
         self.candidates[filename] = CandidateState(last_size=size_bytes, last_checked_monotonic=self._monotonic())
+        # The stability clock starts immediately (see candidates[] above),
+        # so "the stability check begins" happens right here, not on some
+        # later poll -- there is no in-between "identified but not yet
+        # being watched" window in this implementation.
+        self.repository.mark_stability_check_started(filename)
         logger.info(
             "file_identified filename=%s size_bytes=%s source=%s",
             filename,
@@ -177,15 +182,22 @@ class Collector:
                 result.reason,
             )
             if not result.is_valid:
+                # Deterministic, content-based failure: the same bytes will
+                # fail the same check again on every future poll, so this is
+                # terminal rather than something worth retrying forever. The
+                # file is left exactly where it is (incoming/) for manual
+                # investigation -- process_file() will skip it from now on.
                 logger.error("archive_validation_failed filename=%s reason=%s", filename, result.reason)
+                self.repository.mark_collection_failed(filename, result.reason)
                 return
 
             logger.info("extraction_started filename=%s destination=%s", filename, processing_dir)
             start = self._monotonic()
             try:
                 extracted = archive.safe_extract(incoming_path, processing_dir)
-            except Exception:
+            except Exception as exc:
                 logger.exception("extraction_failed filename=%s", filename)
+                self.repository.mark_collection_failed(filename, str(exc))
                 return
             duration_ms = int((self._monotonic() - start) * 1000)
             logger.info(
@@ -195,7 +207,10 @@ class Collector:
                 len(extracted),
                 duration_ms,
             )
-            self.repository.mark_uncompressed(filename, datetime.now(timezone.utc))
+            csv_size_bytes = sum(
+                os.path.getsize(os.path.join(processing_dir, name)) for name in extracted
+            )
+            self.repository.mark_collected(filename, csv_size_bytes, datetime.now(timezone.utc))
 
         os.makedirs(os.path.dirname(processed_path), exist_ok=True)
         os.replace(incoming_path, processed_path)
@@ -208,6 +223,12 @@ class Collector:
 
         if record is None:
             self.identify_new_file(filename)
+            return
+
+        if record.lifecycle_status == "failed":
+            # Terminal state -- collection permanently failed for this file
+            # (see validate_extract_and_move). Never retried automatically;
+            # left in place for manual investigation.
             return
 
         if not record.confirmed_not_growing:

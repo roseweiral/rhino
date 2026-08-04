@@ -9,8 +9,8 @@ export type ServiceState =
 export interface UseServiceResult {
   state: ServiceState
   actionPending: boolean
-  start: () => void
-  stop: () => void
+  start: () => Promise<void>
+  stop: () => Promise<void>
 }
 
 /** Polls {baseUrl}/health every intervalMs while mounted, and exposes
@@ -64,7 +64,7 @@ export function useService(baseUrl: string, intervalMs: number): UseServiceResul
   return {
     state,
     actionPending,
-    start: () => void runAction('start'),
-    stop: () => void runAction('stop'),
+    start: () => runAction('start'),
+    stop: () => runAction('stop'),
   }
 }

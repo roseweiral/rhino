@@ -2,6 +2,7 @@ import json
 import threading
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 
 import pytest
 
@@ -40,6 +41,26 @@ def running_server():
     )
     base_url = f"http://127.0.0.1:{server.server_address[1]}"
     yield base_url, running_event, repository
+    server.shutdown()
+
+
+@pytest.fixture
+def stats_server():
+    repository = FakeFileRepository()
+    running_event = threading.Event()
+    running_event.set()
+
+    server = control_server.start_server(
+        host="127.0.0.1",
+        port=0,
+        service_name="collector",
+        health_check_fn=lambda: {"process": True, "database": repository.ping()},
+        running_event=running_event,
+        repository=repository,
+        stats_provider=repository.get_pipeline_statistics,
+    )
+    base_url = f"http://127.0.0.1:{server.server_address[1]}"
+    yield base_url, repository
     server.shutdown()
 
 
@@ -119,3 +140,80 @@ def test_health_only_server_has_no_status_or_control_endpoints(health_only_serve
     _request("GET", f"{base_url}/status", expect_status=404)
     _request("POST", f"{base_url}/start", expect_status=404)
     _request("POST", f"{base_url}/stop", expect_status=404)
+
+
+def test_server_without_stats_provider_returns_404(running_server):
+    """The other three services never pass stats_provider -- confirms the
+    endpoint stays fully opt-in and doesn't leak onto every control server."""
+    base_url, _running_event, _repository = running_server
+    _request("GET", f"{base_url}/api/pipeline/statistics", expect_status=404)
+
+
+def test_pipeline_statistics_returns_200_with_documented_contract(stats_server):
+    base_url, repository = stats_server
+    repository.insert_identified_file("events_a.tgz", size_bytes=500, identified_on=datetime.now(timezone.utc))
+
+    _status, body = _request("GET", f"{base_url}/api/pipeline/statistics", expect_status=200)
+
+    assert set(body.keys()) == {
+        "generated_at",
+        "awaiting_ingestion",
+        "collected",
+        "processing",
+        "processed",
+        "failed",
+    }
+    assert set(body["awaiting_ingestion"].keys()) == {"file_count", "total_size_bytes"}
+    assert set(body["collected"].keys()) == {"file_count", "total_size_bytes"}
+    assert set(body["processing"].keys()) == {"file_count", "active_batch_count", "known_row_count"}
+    assert set(body["processed"].keys()) == {"file_count", "total_size_bytes", "oldest_processed_at"}
+    assert set(body["failed"].keys()) == {"file_count", "batch_count"}
+
+
+def test_pipeline_statistics_counts_and_sizes_are_integers(stats_server):
+    base_url, repository = stats_server
+    repository.insert_identified_file("events_b.tgz", size_bytes=500, identified_on=datetime.now(timezone.utc))
+
+    _status, body = _request("GET", f"{base_url}/api/pipeline/statistics", expect_status=200)
+
+    assert isinstance(body["awaiting_ingestion"]["file_count"], int)
+    assert isinstance(body["awaiting_ingestion"]["total_size_bytes"], int)
+    assert isinstance(body["processing"]["known_row_count"], int)
+
+
+def test_pipeline_statistics_timestamps_are_utc_iso8601(stats_server):
+    base_url, _repository = stats_server
+    _status, body = _request("GET", f"{base_url}/api/pipeline/statistics", expect_status=200)
+
+    assert body["generated_at"].endswith("Z")
+    # Round-trips through fromisoformat once the trailing Z is normalised.
+    datetime.fromisoformat(body["generated_at"].replace("Z", "+00:00"))
+
+
+def test_pipeline_statistics_empty_pipeline_is_zero(stats_server):
+    base_url, _repository = stats_server
+    _status, body = _request("GET", f"{base_url}/api/pipeline/statistics", expect_status=200)
+
+    assert body["awaiting_ingestion"] == {"file_count": 0, "total_size_bytes": 0}
+    assert body["collected"] == {"file_count": 0, "total_size_bytes": 0}
+    assert body["processed"]["file_count"] == 0
+    assert body["failed"] == {"file_count": 0, "batch_count": 0}
+
+
+def test_pipeline_statistics_returns_503_on_database_failure(stats_server):
+    base_url, repository = stats_server
+    repository.pipeline_statistics_error = RuntimeError("connection to database lost")
+
+    _status, body = _request("GET", f"{base_url}/api/pipeline/statistics", expect_status=503)
+    assert "error" in body
+
+
+def test_pipeline_statistics_response_never_contains_credentials(stats_server):
+    base_url, repository = stats_server
+    repository.insert_identified_file("events_c.tgz", size_bytes=500, identified_on=datetime.now(timezone.utc))
+
+    _status, body = _request("GET", f"{base_url}/api/pipeline/statistics", expect_status=200)
+
+    serialized = json.dumps(body).lower()
+    for forbidden in ("password", "postgres_password", "change-me", "secret"):
+        assert forbidden not in serialized

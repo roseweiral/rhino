@@ -591,6 +591,136 @@ choice to `service_control`. Stopping the worker pauses identification,
 stability checks, copying, extraction, and retention all together — the
 whole poll cycle — until started again.
 
+## Pipeline statistics
+
+`GET /api/pipeline/statistics` is collector's newest endpoint — it exists
+here (rather than as a new dedicated service) because collector already
+owns `ingested_files`, where most of this state lives, and because "reuse
+the existing backend/API service" was the explicit brief. Every value
+comes from PostgreSQL; React never queries the database, and never
+inspects any container's filesystem — that's the whole point of this
+endpoint existing.
+
+### Lifecycle model
+
+Every logical source archive (a `.tgz` and its one extracted `.csv`,
+always counted as **one** file, never two) maps to exactly one current
+`ingested_files.lifecycle_status`:
+
+```
+identified -> stability_check -> collected -> processing -> processed -> retention_deleted
+                                                    \
+                                                     -> failed
+```
+
+| Value                | Set by              | Meaning                                                         |
+|-------------------------|------------------------|----------------------------------------------------------------|
+| `identified`          | collector             | Row just inserted; column default, never re-set once past it.   |
+| `stability_check`     | collector             | Set immediately on identification — the stability clock starts in the same step, so there's no separate "identified but not yet watched" window in this implementation. |
+| `collected`           | collector              | Confirmed stable, copied, and extracted; also the state a source is *reverted to* if a batch that had claimed it later fails or is released. |
+| `waiting_for_batch`   | *(reserved, unused)*  | Kept in the `CHECK` constraint for schema completeness/future use, but this implementation never distinguishes it from `collected` — nothing happens at a "waiting" moment, so there's no event to hang a separate transition off. |
+| `processing`          | parquet-processor      | Source has been claimed by a batch (`parquet_batch_sources` row exists). |
+| `processed`           | parquet-processor      | That batch committed successfully.                               |
+| `retention_deleted`   | collector (retention)  | The `processed/<stem>/` directory was deleted; **the database row is never deleted** — this is deliberately permanent, historical metadata. |
+| `failed`              | collector or parquet-processor | Terminal. See below.                                    |
+
+Two columns already existed for other reasons and are reused here rather
+than duplicated: `uncompressed_at` (≈ "extracted"), `parquet_completed_at`
+(≈ "processed"), and `deleted_from_processed_at` (≈ "retention_deleted").
+Only genuinely new state was added: `lifecycle_status` itself,
+`failure_message`, and `csv_size_bytes` (the extracted CSV's size was
+never tracked before). `retained_source_size_bytes` is **not** a stored
+column — it's computed at query time as `size_bytes + csv_size_bytes`,
+so it can never drift out of sync with the two numbers it's derived from.
+
+**Failure is now terminal, not retried forever.** Before this task,
+collector retried a permanently-malformed `.tgz` on every single poll,
+forever — there was no way for it to ever stop. Archive-validation and
+extraction failures are content-based and deterministic: retrying the
+exact same bytes will fail the exact same way every time. Both now call
+`mark_collection_failed()`, which is a one-way door — `process_file()`
+skips any source already `failed` on every subsequent poll. The file is
+left exactly where it is (`incoming/`) for manual investigation; nothing
+is auto-quarantined into a separate directory the way parquet-processor's
+failures are, since this task didn't ask for that.
+
+**A batch failure never leaves a source stuck in limbo.** When
+parquet-processor claims a source, it sets `processing` immediately. If
+that batch later fails or is recovered as stale, every source that isn't
+the one actually responsible is *released* — and release now also reverts
+`lifecycle_status` back to `collected` in the same operation (see
+`ParquetRepository.release_source` in parquet-processor's own code), so it
+correctly reappears under "Collected" rather than being stuck showing
+"Processing" against a batch that no longer exists.
+
+### The five dashboard statistics
+
+| Card                 | Definition                                                                              | Fields |
+|-------------------------|-----------------------------------------------------------------------------------------|--------|
+| **Awaiting ingestion** | `lifecycle_status IN ('identified', 'stability_check')`                                | `file_count`, `total_size_bytes` (archive size only — no CSV exists yet) |
+| **Collected**          | `lifecycle_status IN ('collected', 'waiting_for_batch')`                               | `file_count`, `total_size_bytes` (archive + csv) |
+| **Processing**         | Sources claimed by a batch whose `batch_status IN ('forming', 'ready', 'processing')`  | `file_count`, `active_batch_count` (distinct batches), `known_row_count` |
+| **Processed**          | `lifecycle_status = 'processed'` — committed, still sitting in `processed/` awaiting retention | `file_count`, `total_size_bytes` (archive + csv = the actual retained footprint, **not** Parquet output size), `oldest_processed_at` |
+| **Failed**             | `lifecycle_status = 'failed'` sources, plus `parquet_batches.batch_status = 'failed'`   | `file_count`, `batch_count` (independent numbers — a batch can fail without any one source being "responsible", see parquet-processor's Failure and rollback docs) |
+
+"Processing" is deliberately **not** derived from `ingested_files` alone —
+it's a live join against `parquet_batch_sources`/`parquet_batches`, which
+is the actual source of truth for which batch is active and how many rows
+it's expected to carry. This keeps `active_batch_count` and
+`known_row_count` exact rather than inferred.
+
+Every value is produced by **one SQL statement** (CTEs, not a persisted
+`CREATE VIEW`) — a single statement is inherently one consistent snapshot
+under Postgres's MVCC, which is what "one logically consistent snapshot"
+actually requires; wrapping several separate autocommitted statements in
+an explicit transaction would have been more code for the same guarantee.
+See `_PIPELINE_STATISTICS_QUERY` in `app/database.py` for the full query.
+
+### API contract
+
+```json
+{
+  "generated_at": "2026-08-03T18:52:00Z",
+  "awaiting_ingestion": {"file_count": 12, "total_size_bytes": 193252557},
+  "collected": {"file_count": 28, "total_size_bytes": 432852172},
+  "processing": {"file_count": 46, "active_batch_count": 2, "known_row_count": 683241},
+  "processed": {"file_count": 73, "total_size_bytes": 1932735283, "oldest_processed_at": "2026-08-03T16:38:00Z"},
+  "failed": {"file_count": 1, "batch_count": 0}
+}
+```
+
+All counts and byte values are plain integers; timestamps are UTC
+ISO 8601 with a `Z` suffix. No formatted display strings, no database
+credentials, ever. On a database failure, the endpoint returns `503` with
+`{"error": "..."}` rather than crashing the control server thread.
+
+```bash
+curl http://localhost:8082/api/pipeline/statistics
+```
+
+Logged for every request (never including credentials):
+
+```
+2026-08-03T18:52:00Z INFO pipeline_statistics_requested
+2026-08-03T18:52:00Z INFO pipeline_statistics_returned awaiting_ingestion=12 collected=28 processing=46 processed=73 failed=1 query_duration_ms=18 response_duration_ms=19
+```
+
+### Inspecting source lifecycle state directly
+
+```bash
+docker compose exec database psql -U event_processor -d event_processor
+```
+
+```sql
+SELECT
+    lifecycle_status,
+    COUNT(*) AS file_count,
+    SUM(COALESCE(size_bytes, 0) + COALESCE(csv_size_bytes, 0)) AS retained_size_bytes
+FROM ingested_files
+GROUP BY lifecycle_status
+ORDER BY lifecycle_status;
+```
+
 ## Watching collector logs
 
 ```bash
@@ -1158,6 +1288,54 @@ silently resetting to "running". `file-intake` gained its first-ever
 Postgres connection purely
 to support this — it has no other reason to talk to the database.
 
+## Pipeline activity
+
+Below the service-status grid, a second section titled "Pipeline
+activity" shows five cards summarizing what the pipeline is actually
+doing, sourced entirely from collector's `GET /api/pipeline/statistics`
+(see collector's own [Pipeline statistics](#pipeline-statistics)
+section for exactly what each number means) — the frontend never
+computes these figures itself, it only formats numbers the API already
+returns as plain integers.
+
+- **Awaiting ingestion**, **Collected**, **Processing**, **Processed**,
+  **Failed** — in that order, matching the pipeline's actual flow, with
+  Failed visually set apart (a distinct red-tinted card) since it's not a
+  step every file passes through.
+- Polled independently of the health cards, every
+  `VITE_PIPELINE_STATS_REFRESH_SECONDS` seconds (default `10`, see
+  Configuration below) via `usePipelineStatistics`
+  (`src/hooks/usePipelineStatistics.ts`) — the same in-flight/overlap
+  guard and `AbortController`-based cleanup pattern as `useService`, so a
+  slow response is never double-requested.
+- A manual **Refresh** button re-triggers the same fetch on demand, and
+  starting or stopping any of the three worker services (see above)
+  automatically re-fetches statistics right after that action completes
+  — always by asking the API again, never by guessing or incrementing
+  numbers on the client. See `withStatsRefresh` in `App.tsx`.
+
+**States**, distinguished by both wording and layout so colour is never
+the only signal:
+
+| State | Shown when | Appearance |
+|---|---|---|
+| Loading | No successful response yet | "Loading pipeline statistics…", no card grid |
+| Empty (healthy) | A successful response where every count is genuinely `0` | Normal card grid, `0 files` / `0 B` shown like any other value — not treated as an error |
+| Stale | A refresh failed, but an earlier response succeeded | Card grid still shows the **last good** data (never blanked or zeroed), plus "Statistics unavailable — showing data from …" |
+| Error | The very first request fails, so there is no prior data to fall back to | "Statistics unavailable", no card grid |
+
+**Formatting** (`src/lib/format.ts`) — the API itself always stays raw
+integers and ISO 8601 timestamps; only the display layer formats:
+
+- `formatBytes` — decimal (1000-based, i.e. KB/MB/GB, not binary
+  KiB/MiB/GiB) to match how the numbers are described in this project's
+  own spec; whole numbers for B/KB, one decimal place from MB up (e.g.
+  `193.3 MB`, `1.9 GB`).
+- `formatCount` — thousands separators (`683,241`).
+- `formatAge` — `"Xh Ym"` once an hour has passed, `"Ym"` under an hour,
+  computed against the browser's current time, used for Processed's
+  "oldest still retained" figure.
+
 ## Accessibility
 
 - Exactly one `h1` (the product name); `h2` for "Platform overview"; `h3`
@@ -1184,6 +1362,7 @@ to support this — it has no other reason to talk to the database.
 | `VITE_COLLECTOR_PORT`        | `8082`             | Port the browser polls for collector's health/control |
 | `VITE_PARQUET_PROCESSOR_PORT`| `8083`             | Port the browser polls for parquet-processor's health/control |
 | `VITE_DATA_STORE_PORT`       | `8084`             | Port the browser polls for data-store's health       |
+| `VITE_PIPELINE_STATS_REFRESH_SECONDS` | `10`      | Seconds between polls of collector's `/api/pipeline/statistics` |
 
 The Vite dev server binds `0.0.0.0` (`vite --host 0.0.0.0`, also set in
 `vite.config.ts`) so it's reachable from outside the container, and does
@@ -1236,6 +1415,19 @@ Tests use Vitest + React Testing Library, split across:
 - `src/lib/api.test.ts` and `src/lib/deriveDatabaseState.test.ts` — the
   fetch wrapper's 200/503/error handling and the Database-from-collector
   derivation logic in isolation.
+- `src/lib/format.test.ts` — `formatBytes`/`formatCount`/`formatAge`
+  edge cases (zero/negative, unit boundaries, sub-hour vs. hour-plus
+  ages).
+- `src/hooks/usePipelineStatistics.test.ts` — loads on mount, refreshes
+  on the configured interval (fake timers), skips overlapping requests,
+  retains stale data and flips to `error` on a failed refresh, and clears
+  its interval on unmount.
+- `src/components/PipelineStatsSection.test.tsx` — loading/empty/stale/
+  error states, all five cards with correctly formatted values, and the
+  manual Refresh button calling `refresh()`.
+- `src/App.test.tsx` also covers: the Pipeline activity section and its
+  cards render, and a worker-control action triggers an extra statistics
+  fetch afterward.
 
 Run everything inside a container — no local Node install required:
 

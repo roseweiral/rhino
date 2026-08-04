@@ -271,6 +271,77 @@ def test_invalid_archive_is_not_moved_to_processed(tmp_path):
     assert not os.path.exists(_processed_path(cfg, filename))
 
 
+def test_invalid_archive_marks_lifecycle_failed_and_stops_retrying(tmp_path):
+    cfg = make_config(tmp_path)
+    repo = FakeFileRepository()
+    clock = FakeClock()
+    collector = Collector(cfg, repo, monotonic=clock)
+
+    filename = "events_bad_archive.tgz"
+    with tarfile.open(_source_path(cfg, filename), "w:gz") as tar:
+        data = b"not a csv"
+        info = tarfile.TarInfo(name="readme.txt")
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+
+    collector.process_file(filename)
+    clock.advance(60)
+    collector.process_file(filename)  # confirmed stable
+    collector.process_file(filename)  # copy
+    collector.process_file(filename)  # validation fails -> lifecycle_status='failed'
+
+    record = repo.get_file_record(filename)
+    assert record.lifecycle_status == "failed"
+    assert record.failure_message
+
+    # A later poll must not retry it: the incoming/ copy is left exactly as
+    # it was, not re-validated, re-copied, or removed.
+    incoming_snapshot = os.path.getmtime(os.path.join(cfg.incoming_directory, filename))
+    clock.advance(1000)
+    collector.process_file(filename)
+    assert os.path.getmtime(os.path.join(cfg.incoming_directory, filename)) == incoming_snapshot
+    assert repo.get_file_record(filename).lifecycle_status == "failed"
+
+
+def test_stability_check_transition_is_recorded(tmp_path):
+    """The stability clock starts immediately upon identification (see
+    identify_new_file), so 'the stability check begins' happens on the very
+    same poll cycle as identification, not on some later observation."""
+    cfg = make_config(tmp_path)
+    repo = FakeFileRepository()
+    clock = FakeClock()
+    collector = Collector(cfg, repo, monotonic=clock)
+
+    filename = "events_m2.tgz"
+    write_tgz(_source_path(cfg, filename), "events_m2.csv")
+
+    collector.process_file(filename)  # identify
+    assert repo.get_file_record(filename).lifecycle_status == "stability_check"
+
+
+def test_collected_records_csv_size_bytes(tmp_path):
+    cfg = make_config(tmp_path)
+    repo = FakeFileRepository()
+    clock = FakeClock()
+    collector = Collector(cfg, repo, monotonic=clock)
+
+    filename = "events_n2.tgz"
+    write_tgz(_source_path(cfg, filename), "events_n2.csv")
+    collector.process_file(filename)
+    clock.advance(60)
+    collector.process_file(filename)  # confirmed stable
+    collector.process_file(filename)  # copy
+    collector.process_file(filename)  # validate + extract + move
+
+    record = repo.get_file_record(filename)
+    assert record.lifecycle_status == "collected"
+    assert record.csv_size_bytes is not None
+    assert record.csv_size_bytes > 0
+
+    extracted_csv = os.path.join(cfg.processing_directory, "events_n2", "events_n2.csv")
+    assert record.csv_size_bytes == os.path.getsize(extracted_csv)
+
+
 def test_source_file_is_never_deleted(tmp_path):
     cfg = make_config(tmp_path)
     repo = FakeFileRepository()

@@ -23,14 +23,23 @@ class FakeParquetRepository:
         self._next_output_pk = 1
         self._service_control = {}
         self.ping_result = True
+        self._lifecycle_status = {}  # filename -> str, mirrors ingested_files.lifecycle_status
+        self._failure_messages = {}  # filename -> str
 
     # -- test setup helpers ---------------------------------------------------------------
 
     def seed_ingested_file(self, filename, file_id, identified_on_file_intake):
         self._ingested_files[filename] = {"id": file_id, "identified_on_file_intake": identified_on_file_intake}
+        self._lifecycle_status.setdefault(filename, "collected")
 
     def parquet_completed_at(self, filename):
         return self._parquet_completed.get(filename)
+
+    def get_lifecycle_status(self, filename):
+        return self._lifecycle_status.get(filename)
+
+    def get_failure_message(self, filename):
+        return self._failure_messages.get(filename)
 
     # -- ingested_files lookups -------------------------------------------------------------
 
@@ -39,6 +48,14 @@ class FakeParquetRepository:
 
     def mark_parquet_completed(self, filename, when):
         self._parquet_completed[filename] = when
+        self._lifecycle_status[filename] = "processed"
+
+    def mark_source_claimed_in_ingested_files(self, filename):
+        self._lifecycle_status[filename] = "processing"
+
+    def mark_source_failed_in_ingested_files(self, filename, failure_message):
+        self._lifecycle_status[filename] = "failed"
+        self._failure_messages[filename] = failure_message
 
     # -- availability -------------------------------------------------------------------------
 
@@ -166,6 +183,8 @@ class FakeParquetRepository:
         source = self._sources.pop(source_id, None)
         if source is not None:
             self._source_key_to_pk.pop((source.source_archive, source.source_filename), None)
+            if self._lifecycle_status.get(source.source_archive) == "processing":
+                self._lifecycle_status[source.source_archive] = "collected"
 
     def list_sources_for_batch(self, batch_db_id):
         return sorted((s for s in self._sources.values() if s.parquet_batch_id == batch_db_id), key=lambda s: s.id)

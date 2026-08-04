@@ -18,9 +18,23 @@ function healthResponse(
   return new Response(JSON.stringify(body), { status: status === 'ok' ? 200 : 503 })
 }
 
+function statsResponse(overrides: Partial<Record<string, unknown>> = {}) {
+  const body = {
+    generated_at: '2026-08-03T18:52:00Z',
+    awaiting_ingestion: { file_count: 0, total_size_bytes: 0 },
+    collected: { file_count: 0, total_size_bytes: 0 },
+    processing: { file_count: 0, active_batch_count: 0, known_row_count: 0 },
+    processed: { file_count: 0, total_size_bytes: 0, oldest_processed_at: null },
+    failed: { file_count: 0, batch_count: 0 },
+    ...overrides,
+  }
+  return new Response(JSON.stringify(body), { status: 200 })
+}
+
 function installHealthyFetch() {
   const fetchMock = vi.fn((input: RequestInfo | URL, _init?: RequestInit) => {
     const url = String(input)
+    if (url.includes(':8082/api/pipeline/statistics')) return Promise.resolve(statsResponse())
     if (url.includes(':8081')) return Promise.resolve(healthResponse('file-intake', { running: true }))
     if (url.includes(':8082')) return Promise.resolve(healthResponse('collector', { running: true }))
     if (url.includes(':8083')) return Promise.resolve(healthResponse('parquet-processor', { running: true }))
@@ -32,12 +46,14 @@ function installHealthyFetch() {
   return fetchMock
 }
 
-/** Renders App and lets the initial round of health polls settle (each
- * useService issues one fetch on mount) before the test proceeds, so state
- * updates never land outside of React's act() boundary. */
+/** Renders App and lets the initial round of health/statistics polls settle
+ * (each useService/usePipelineStatistics issues one fetch on mount) before
+ * the test proceeds, so state updates never land outside of React's act()
+ * boundary. */
 async function renderApp() {
   render(<App />)
   await act(async () => {
+    await Promise.resolve()
     await Promise.resolve()
     await Promise.resolve()
   })
@@ -113,6 +129,7 @@ describe('App', () => {
   it("derives the Database card from collector's own database check", async () => {
     const fetchMock = vi.fn((input: RequestInfo | URL, _init?: RequestInit) => {
       const url = String(input)
+      if (url.includes(':8082/api/pipeline/statistics')) return Promise.resolve(statsResponse())
       if (url.includes(':8082'))
         return Promise.resolve(
           healthResponse('collector', { running: true, checks: { process: true, database: false } }),
@@ -131,7 +148,7 @@ describe('App', () => {
     await waitFor(() => {
       expect(within(databaseCard as HTMLElement).getByText('Unhealthy')).toBeInTheDocument()
     })
-    // Only 4 real polls happen -- Database has no /health call of its own.
+    // Only 4 real health polls happen -- Database has no /health call of its own.
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes(':8085'))).toBe(false)
   })
 
@@ -149,11 +166,13 @@ describe('App', () => {
     expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Custom Rhino Name')
   })
 
-  it('polls each controllable/health-only service on mount', async () => {
+  it('polls each controllable/health-only service, plus pipeline statistics, on mount', async () => {
     const fetchMock = installHealthyFetch()
     await renderApp()
-    // file-intake, collector, parquet-processor, data-store -- Database is derived, not polled itself.
-    expect(fetchMock).toHaveBeenCalledTimes(4)
+    // file-intake, collector (health), parquet-processor, data-store, plus
+    // collector's pipeline statistics endpoint -- Database is derived, not
+    // polled itself.
+    expect(fetchMock).toHaveBeenCalledTimes(5)
   })
 
   it('clicking Stop on File Intake posts to its /stop endpoint', async () => {
@@ -171,6 +190,36 @@ describe('App', () => {
           return String(url).includes(':8081/stop') && initRecord?.method === 'POST'
         }),
       ).toBe(true)
+    })
+  })
+
+  it('loads pipeline statistics on render and shows the Pipeline activity section', async () => {
+    installHealthyFetch()
+    await renderApp()
+
+    expect(screen.getByRole('heading', { level: 2, name: 'Pipeline activity' })).toBeInTheDocument()
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 3, name: 'Awaiting ingestion' })).toBeInTheDocument()
+    })
+  })
+
+  it('refreshes pipeline statistics after a worker-control action completes', async () => {
+    const fetchMock = installHealthyFetch()
+    await renderApp()
+    await waitFor(() => expect(screen.getAllByText('Healthy')).toHaveLength(5))
+
+    const statsCallsBefore = fetchMock.mock.calls.filter(([url]) =>
+      String(url).includes('/api/pipeline/statistics'),
+    ).length
+
+    const fileIntakeCard = screen.getByRole('heading', { level: 3, name: 'File Intake' }).closest('article')
+    fireEvent.click(within(fileIntakeCard as HTMLElement).getByRole('button', { name: 'Stop' }))
+
+    await waitFor(() => {
+      const statsCallsAfter = fetchMock.mock.calls.filter(([url]) =>
+        String(url).includes('/api/pipeline/statistics'),
+      ).length
+      expect(statsCallsAfter).toBeGreaterThan(statsCallsBefore)
     })
   })
 })

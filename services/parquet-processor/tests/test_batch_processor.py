@@ -346,3 +346,70 @@ def test_memory_bounded_writer_flushes_mid_batch_not_just_at_end(tmp_path):
 
     outputs = repo.list_outputs_for_batch(1)
     assert sum(o.row_count for o in outputs) == 6000
+
+
+# -- ingested_files lifecycle_status wiring ------------------------------------------------
+
+
+def test_claimed_source_shows_processing_in_ingested_files(tmp_path):
+    config = make_config(tmp_path)
+    repo = FakeParquetRepository()
+    repo.seed_ingested_file("events_a.tgz", 1, datetime.now(timezone.utc))
+    write_source_csv(config, "events_a", [_row(1)])
+
+    # Claim happens as part of process_batch, but the source completes and
+    # moves on before we can observe the intermediate 'processing' value --
+    # so drive _claim_sources directly to observe it in isolation.
+    from app.batch_processor import _claim_sources
+
+    candidates = discover_candidates(config.processing_directory, repo)
+    _claim_sources(repo, 1, candidates)
+
+    assert repo.get_lifecycle_status("events_a.tgz") == "processing"
+
+
+def test_successful_batch_marks_source_processed_in_ingested_files(tmp_path):
+    config = make_config(tmp_path)
+    repo = FakeParquetRepository()
+    repo.seed_ingested_file("events_b.tgz", 1, datetime.now(timezone.utc))
+    write_source_csv(config, "events_b", [_row(1)])
+
+    decision = build_decision(config, repo)
+    assert process_batch(config, repo, decision) is True
+
+    assert repo.get_lifecycle_status("events_b.tgz") == "processed"
+
+
+def test_failed_batch_marks_responsible_source_failed_in_ingested_files(tmp_path):
+    config = make_config(tmp_path)
+    repo = FakeParquetRepository()
+    repo.seed_ingested_file("events_bad.tgz", 1, datetime.now(timezone.utc))
+    bad_row = _row(1)
+    bad_row[0] = "not-a-timestamp"
+    write_source_csv(config, "events_bad", [bad_row])
+
+    decision = build_decision(config, repo)
+    assert process_batch(config, repo, decision) is False
+
+    assert repo.get_lifecycle_status("events_bad.tgz") == "failed"
+    assert repo.get_failure_message("events_bad.tgz")
+
+
+def test_failed_batch_reverts_innocent_sources_to_collected_in_ingested_files(tmp_path):
+    config = make_config(tmp_path)
+    repo = FakeParquetRepository()
+    repo.seed_ingested_file("events_good.tgz", 1, datetime.now(timezone.utc))
+    repo.seed_ingested_file("events_bad2.tgz", 2, datetime.now(timezone.utc))
+    write_source_csv(config, "events_good", [_row(1)])
+    bad_row = _row(1)
+    bad_row[0] = "not-a-timestamp"
+    write_source_csv(config, "events_bad2", [bad_row])
+
+    decision = build_decision(config, repo)
+    assert process_batch(config, repo, decision) is False
+
+    # The innocent source was claimed (briefly 'processing') then released
+    # on rollback -- it must revert to 'collected', not stay stuck on
+    # 'processing' with no active batch, and must not become 'failed'.
+    assert repo.get_lifecycle_status("events_good.tgz") == "collected"
+    assert repo.get_lifecycle_status("events_bad2.tgz") == "failed"
