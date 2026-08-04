@@ -29,6 +29,9 @@ def make_config(tmp_path, **overrides):
         max_files_per_interval=1,
         min_rows_per_file=0,
         max_rows_per_file=10000,
+        marker_event_percentage=0,
+        marker_min_fields_per_event=1,
+        marker_max_fields_per_event=2,
         control_port=8081,
         postgres_db="db",
         postgres_user="user",
@@ -47,17 +50,19 @@ def read_csv_rows(path):
 
 
 def test_row_count_within_configured_range(tmp_path):
+    cfg = make_config(tmp_path)
     for expected_rows in (0, 1, 37, 500):
         csv_path = tmp_path / f"rows_{expected_rows}.csv"
-        generator.generate_csv(str(csv_path), expected_rows)
+        generator.generate_csv(str(csv_path), expected_rows, cfg)
         rows = read_csv_rows(csv_path)
         assert rows[0] == fake_data.CSV_HEADER
         assert len(rows) - 1 == expected_rows
 
 
 def test_zero_row_csv_contains_header(tmp_path):
+    cfg = make_config(tmp_path)
     csv_path = tmp_path / "empty.csv"
-    generator.generate_csv(str(csv_path), 0)
+    generator.generate_csv(str(csv_path), 0, cfg)
     rows = read_csv_rows(csv_path)
     assert rows == [fake_data.CSV_HEADER]
 
@@ -84,8 +89,9 @@ def test_csv_quotes_values_with_special_characters(tmp_path, monkeypatch):
     ]
     monkeypatch.setattr(fake_data, "build_row", lambda base_time: tricky_row)
 
+    cfg = make_config(tmp_path)
     csv_path = tmp_path / "quoting.csv"
-    generator.generate_csv(str(csv_path), 1)
+    generator.generate_csv(str(csv_path), 1, cfg)
 
     rows = read_csv_rows(csv_path)
     assert rows[1] == tricky_row
@@ -93,9 +99,10 @@ def test_csv_quotes_values_with_special_characters(tmp_path, monkeypatch):
 
 
 def test_tgz_can_be_opened_and_contains_one_expected_member(tmp_path):
+    cfg = make_config(tmp_path)
     csv_path = tmp_path / "events_test.csv"
     tgz_path = tmp_path / "events_test.tgz"
-    generator.generate_csv(str(csv_path), 5)
+    generator.generate_csv(str(csv_path), 5, cfg)
     generator.build_archive(str(csv_path), str(tgz_path))
 
     with tarfile.open(tgz_path, "r:gz") as tar:
@@ -106,9 +113,10 @@ def test_tgz_can_be_opened_and_contains_one_expected_member(tmp_path):
 
 
 def test_validate_archive_rejects_wrong_member_name(tmp_path):
+    cfg = make_config(tmp_path)
     csv_path = tmp_path / "events_test.csv"
     tgz_path = tmp_path / "events_test.tgz"
-    generator.generate_csv(str(csv_path), 1)
+    generator.generate_csv(str(csv_path), 1, cfg)
     generator.build_archive(str(csv_path), str(tgz_path))
 
     assert generator.validate_archive(str(tgz_path), "wrong_name.csv") is False

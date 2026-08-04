@@ -153,6 +153,7 @@ export const SQL_VERBS = [
   'EXPLAIN',
   'RENAME',
   'COMMENT',
+  'BIG BAD ACTION', // "fish in the barrel" demonstration marker -- see lib/markerSuggestions.ts
 ] as const
 
 export interface EventsQueryRequest {

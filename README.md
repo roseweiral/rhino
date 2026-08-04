@@ -262,6 +262,108 @@ uid_chain,sql_verb,object_name,full_sql
 Rows are written with Python's `csv` module, so commas, quotes, and other
 special characters in `full_sql` are quoted correctly.
 
+## "Fish in the barrel" demonstration markers
+
+A small, configurable proportion of generated rows get one or two fields
+deliberately overwritten with recognisable, easy-to-search values — the
+theme is "fish in the barrel": planted test data that's trivial to find
+again, mixed into an otherwise realistic dataset. This exists purely for
+demos, training, and manual testing, so a user can reliably pull up a
+known event via the [Query screen](#suggested-searches-fish-in-the-barrel)
+instead of hunting through synthetic data for something recognisable.
+
+**Rate**: `MARKER_EVENT_PERCENTAGE` (default `2`) — independently, for
+*each* generated row, a `2`-in-`100` chance of being selected as a marker
+row. This is a per-row probability, not a per-file quota: over a large
+dataset the overall rate converges to ~2%, but any individual file
+(especially a small one) may contain zero marker rows, and that's
+expected, not a bug — see `test_small_files_are_not_required_to_contain_a_marker`
+in the test suite.
+
+**Fields per marker row**: `MARKER_MIN_FIELDS_PER_EVENT`/
+`MARKER_MAX_FIELDS_PER_EVENT` (default `1`/`2`) — a selected row gets
+either one or two *distinct* marker categories applied (never the same
+category twice on one row), and every other field on that row is
+generated completely normally. The goal is to "pepper" the dataset, not
+to build obviously-artificial rows where every field looks planted.
+
+**Marker categories**, all centrally defined in
+`services/file-intake/app/markers.py`:
+
+| Category | CSV field | Values |
+|---|---|---|
+| Fish database users | `db_user_name` | `cod`, `haddock`, `salmon`, `trout`, `tuna`, `mackerel`, `sardine`, `halibut`, `marlin`, `swordfish` |
+| Dog-breed servers | `server_host_name` | `server-beagle`, `server-boxer`, `server-collie`, `server-dachshund`, `server-greyhound`, `server-husky`, `server-labrador`, `server-poodle`, `server-spaniel`, `server-terrier` |
+| Knight databases | `database_name` | `arthur`, `lancelot`, `gawain`, `percival`, `galahad`, `tristan`, `bedivere`, `bors`, `kay`, `gereint`, `lamorak`, `gareth`, `gaheris`, `agravain`, `palamedes` |
+| Server IP | `server_ip` | exactly `1.1.1.1` |
+| Client IP | `client_ip` | exactly `2.2.2.2` |
+| SQL verb | `sql_verb` | exactly `BIG BAD ACTION` |
+
+**On the knight list**: Arthurian tradition has no single agreed-upon
+"complete" roster of the Round Table — medieval sources (and modern
+retellings) disagree on both membership and count. The fifteen names
+above are a **fixed, curated demonstration list**, chosen purely for
+being widely recognisable so a user immediately knows they've found a
+planted value. Treat it as stable and documented, not as a claim to
+historical or literary completeness.
+
+**Server IP and client IP are independent** — selecting the server-IP
+category never forces the client-IP category too, and vice versa; each
+row's marker categories are chosen independently, so `server_ip` and
+`client_ip` only appear together on the same row if that row happens to
+be assigned both categories (e.g. as one of the two categories on a
+two-marker row) by chance. A dog-breed hostname likewise has no
+obligation to appear alongside the `1.1.1.1` server IP.
+
+**`BIG BAD ACTION`**: a deliberately-not-a-real SQL verb, to exercise the
+"unrecognised verb" path all the way through the pipeline. When selected,
+`full_sql` is also set to a synthetic, obviously-non-executable value:
+`BIG BAD ACTION ON audit.demo_target`. parquet-processor's classification
+(`services/parquet-processor/app/classification.py`) already treated any
+unrecognised verb safely *before* this task — it sets
+`is_read`/`is_write`/`is_ddl`/`is_privilege_change` all to `false`, logs
+`unknown_sql_verb`, and never rejects the row — so no parquet-processor
+changes were needed to support this marker; it was already correct for
+any unknown verb, and `BIG BAD ACTION` is simply the first one this
+project deliberately exercises end-to-end.
+
+**Never marker-only schema**: no new CSV column or Parquet field was
+added for any of this. Marker values live in the exact same columns
+normal data uses, so they're discoverable through the exact same query
+path as everything else — which is the point: it exercises real
+production behaviour, not a side channel.
+
+**Aggregate-only logging**: individual marker rows and their values are
+never logged (that would be excessive per-row logging). Instead, each
+`event_file_created` log line carries aggregate counts for that file:
+
+```
+2026-08-04T18:54:23Z INFO event_file_created filename=events_20260804T185423_132814_0964740c.tgz rows=1583 size_bytes=79020 archive_path=/data/archive/events_20260804T185423_132814_0964740c.tgz duration_ms=26 marker_rows=310 marker_percentage=19.58 fish_user_markers=77 dog_server_markers=85 knight_database_markers=83 server_ip_markers=65 client_ip_markers=70 sql_verb_markers=80
+```
+
+(The example above is from a verification run with
+`MARKER_EVENT_PERCENTAGE=20`, used deliberately to make marker rows
+appear quickly — see [End-to-end verification](#end-to-end-verification)
+for why, and confirmation the documented default of `2` was restored
+afterward.) Category counts can sum to more than `marker_rows`, since a
+two-marker row contributes to two categories at once.
+
+**Testing**: `tests/test_markers.py` covers category selection (no
+category repeated on one row, exactly the configured field-count range),
+each category's value/field mapping, that normal rows are provably
+untouched, CSV quoting of the marker SQL text, deterministic behaviour
+via an injectable `random.Random` (every test forces specific outcomes
+rather than relying on chance), file-level aggregate-count correctness,
+and one statistical test with a fixed seed and a 20,000-row sample
+asserting the observed rate lands within ±0.5 percentage points of the
+configured 2% (a ~5-standard-deviation tolerance at that sample size —
+generous enough to never flake, tight enough to catch a broken
+probability). `tests_integration/test_marker_pipeline.py` (see
+[Cross-service integration tests](#cross-service-integration-tests))
+proves each marker category survives CSV generation, `.tgz` compression,
+collector extraction, and Parquet conversion completely unchanged, and is
+then found by a real DuckDB exact-match query.
+
 ## File naming
 
 ```
@@ -288,6 +390,9 @@ hierarchy.
 | `MAX_FILES_PER_INTERVAL`        | `10`                        | Maximum files generated per interval          |
 | `MIN_ROWS_PER_FILE`             | `0`                         | Minimum data rows per CSV                     |
 | `MAX_ROWS_PER_FILE`             | `10000`                     | Maximum data rows per CSV                     |
+| `MARKER_EVENT_PERCENTAGE`       | `2`                         | Chance (%) each generated row is a "fish in the barrel" marker row |
+| `MARKER_MIN_FIELDS_PER_EVENT`   | `1`                         | Fewest distinct marker categories applied to a selected marker row |
+| `MARKER_MAX_FIELDS_PER_EVENT`   | `2`                         | Most distinct marker categories applied to a selected marker row |
 | `FILE_INTAKE_CONTROL_PORT`      | `8081`                      | Port for `GET /health`, `GET /status`, `POST /start`/`/stop` |
 | `POSTGRES_*`, `DB_CONNECT_RETRY_INTERVAL_SECONDS` | — (shared with collector) | Connection used solely for `service_control` (see frontend docs) |
 
@@ -344,7 +449,9 @@ cleanest way to do this repeatably.)
 ## Running the tests
 
 Tests use `pytest` and only ever touch temporary directories (`tmp_path`),
-never the real `data/` volume:
+never the real `data/` volume. `tests/test_markers.py` (25 tests) covers
+the "fish in the barrel" marker system specifically — see its own section
+above for what it asserts:
 
 ```bash
 python3 -m venv .venv
@@ -1403,6 +1510,53 @@ its own top-level `app` package.
 
 ---
 
+# Cross-service integration tests
+
+`tests_integration/` (repo root, alongside `tests/` and `services/`) holds
+tests that exercise more than one service's real code in a single process
+— currently just `test_marker_pipeline.py`, proving that a "fish in the
+barrel" marker value genuinely survives the entire pipeline unchanged and
+ends up exact-match queryable, using each service's actual library code
+rather than a mock at every hop:
+
+```
+file-intake (real CSV + .tgz generation, with markers)
+  -> collector (real archive validation + extraction)
+    -> parquet-processor (real row validation, transform, classification)
+      -> a real Hive-partitioned Parquet file, written with PyArrow
+        -> data-store's real DuckDB query engine
+```
+
+No Postgres and no HTTP server is involved anywhere in this suite — it
+calls straight into each service's Python modules with real files on a
+`tmp_path`, which is enough to prove the whole data path end to end.
+
+**The cross-service import problem, and how it's solved**: every service
+defines its own top-level `app` package (`app.generator`, `app.archive`,
+`app.query_engine`, ...), which is fine when each runs in its own
+container, but means only one of them can be `import`ed as `app` at a
+time in a single test process. `_load_service_app()` in
+`test_marker_pipeline.py` clears any previously loaded `app`/`app.*`
+entries from `sys.modules`, repoints `sys.path` at the requested service's
+directory, and only then imports the needed submodule — the caller keeps
+its own local reference (e.g. `fi_generator`) which stays valid even
+after a later call swaps `app` out for a different service, since Python
+module objects aren't invalidated by future `sys.modules` changes, only
+future `import` statements are affected by what's currently cached.
+
+```bash
+python3 -m venv .venv-integration
+source .venv-integration/bin/activate
+pip install -r services/file-intake/requirements.txt \
+            -r services/collector/requirements.txt \
+            -r services/parquet-processor/requirements.txt \
+            -r services/data-store/requirements.txt \
+            -r requirements-dev.txt
+pytest tests_integration -v
+```
+
+---
+
 # frontend
 
 The Rhino Logging dashboard — a React + TypeScript + Vite single-page app.
@@ -1625,6 +1779,50 @@ and resets to page 1. **Reset** clears every filter, restores the
 ten-minute default range, resets sort/page size to their defaults, resets
 to page 1, and re-runs — mirroring the screen's initial state exactly.
 
+### Suggested searches ("fish in the barrel")
+
+Below the form, `components/query/SuggestedSearches.tsx` gives one-click
+access to the [demonstration markers](#fish-in-the-barrel-demonstration-markers)
+file-intake plants into ~2% of generated rows, so a user (or a demo) can
+reliably pull up a known event instead of hunting through realistic-but-
+arbitrary synthetic data. Four groups, expanded by default: **Fish
+people** (the ten `db_user_name` values), **Dog servers** (the ten
+`server_host_name` values), **Knight databases** (the fifteen curated
+`database_name` values — see file-intake's own docs for why this list is
+explicitly *curated*, not a claim to Arthurian completeness), and **Other
+markers** (the fixed `1.1.1.1` server IP, `2.2.2.2` client IP, and
+`BIG BAD ACTION` SQL verb).
+
+Each suggestion is a real `<button>` chip (`aria-pressed` reflects whether
+its value is the field's current value; visible `:focus-visible` outline;
+wraps responsively). Selecting one calls the same `useEventQuery` hook
+every other action on this screen uses — there is no separate query path
+for suggestions, they go through the identical `POST /api/events/query`
+call as a manual Search:
+
+1. sets *only* that one filter field, replacing any previous value already
+   in it;
+2. leaves every other populated filter untouched, so results combine with
+   `AND` exactly like a manual multi-filter search — e.g. selecting
+   **salmon** after already typing `server-beagle` into Server host name
+   searches for both together, and because a marker row usually only
+   carries one or two marker fields, a combined search like that can
+   legitimately return zero rows;
+3. leaves the current date/time range untouched;
+4. resets to page 1;
+5. runs immediately.
+
+A note under the chips — "Suggestions search within the currently
+selected time range. Increase the range if no matching event is found." —
+exists because the default range is only the last ten minutes, and
+markers appear probabilistically; the screen never silently widens the
+range on the user's behalf.
+
+**Clear filters**, next to that note, resets every optional filter to
+blank (but leaves the date range exactly as it is) and re-runs from page
+1 — the fast way to back out of a suggestion (or several) without losing
+the time window you were looking at.
+
 ### Pagination and sorting
 
 Server-side pagination; page size is one of `50/100/250/500` (default
@@ -1724,9 +1922,16 @@ and overlapping-request prevention.
 Component-level tests: `QueryForm`, `ResultsTable` (loading/empty/error/
 stale states, truncation, keyboard row selection, sortable-vs-plain
 headers), `ColumnsControl`, `PaginationControls`, `EventDetailsPanel`
-(dialog semantics, Escape/close, all fields, London+UTC), `QuerySummary`.
+(dialog semantics, Escape/close, all fields, London+UTC), `QuerySummary`,
+and `SuggestedSearches` (every marker list rendered in full, each chip
+calling `applySuggestion` with the right field/value, `aria-pressed`
+reflecting the current filter, keyboard focusability, `Clear filters`).
+`useEventQuery.test.ts` also covers `applySuggestion`/`clearFilters`
+directly: exact field replacement, other filters retained (AND
+combination), date range untouched, page reset to 1.
 `pages/QueryPage.test.tsx` and `App.test.tsx` cover the screen wired
-together end-to-end, including routing from the home page.
+together end-to-end, including routing from the home page and clicking a
+real suggestion chip through to a re-issued request.
 
 ## Accessibility
 

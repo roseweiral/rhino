@@ -6,6 +6,7 @@ import PaginationControls from '../components/query/PaginationControls'
 import QueryForm from '../components/query/QueryForm'
 import QuerySummary from '../components/query/QuerySummary'
 import ResultsTable from '../components/query/ResultsTable'
+import SuggestedSearches from '../components/query/SuggestedSearches'
 import { SERVICE_PORTS } from '../config'
 import { useEventQuery } from '../hooks/useEventQuery'
 import { buildServiceBaseUrl } from '../lib/api'
@@ -41,6 +42,8 @@ export default function QueryPage() {
       </header>
       <main className="app-main query-page__main">
         <QueryForm query={query} />
+
+        <SuggestedSearches query={query} />
 
         <div className="query-page__results-toolbar">
           <QuerySummary

@@ -32,6 +32,8 @@ function makeQuery(overrides: Partial<UseEventQueryResult> = {}): UseEventQueryR
     changePageSize: vi.fn(),
     changeSort: vi.fn(),
     refresh: vi.fn(),
+    applySuggestion: vi.fn(),
+    clearFilters: vi.fn(),
     ...overrides,
   }
 }

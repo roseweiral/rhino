@@ -75,6 +75,8 @@ export interface UseEventQueryResult {
   changePageSize: (size: number) => void
   changeSort: (field: SortField) => void
   refresh: () => void
+  applySuggestion: (field: keyof EventFilters, value: string) => void
+  clearFilters: () => void
 }
 
 /**
@@ -179,24 +181,55 @@ export function useEventQuery(baseUrl: string): UseEventQueryResult {
     runQuery(buildDefaultRequest())
   }, [runQuery])
 
+  // Shared by search(), applySuggestion(), and clearFilters(): builds a
+  // request from the current date/time fields plus the given filters,
+  // validates the range client-side (fast feedback only -- the API
+  // independently re-validates), and runs it from page 1.
+  const runFromForm = useCallback(
+    (nextFilters: EventFilters) => {
+      const request: EventsQueryRequest = {
+        start_time: londonInputsToUtcIso(startDate, startTime),
+        end_time: londonInputsToUtcIso(endDate, endTime),
+        filters: buildFilters(nextFilters),
+        page: 1,
+        page_size: pageSize,
+        sort: { field: sortField, direction: sortDirection },
+      }
+      const validationMessage = validateRange(request.start_time, request.end_time)
+      if (validationMessage) {
+        setPhase('error')
+        setError(new EventsQueryError(validationMessage, 'validation'))
+        return
+      }
+      setPage(1)
+      runQuery(request)
+    },
+    [startDate, startTime, endDate, endTime, pageSize, sortField, sortDirection, runQuery],
+  )
+
   const search = useCallback(() => {
-    const request: EventsQueryRequest = {
-      start_time: londonInputsToUtcIso(startDate, startTime),
-      end_time: londonInputsToUtcIso(endDate, endTime),
-      filters: buildFilters(filters),
-      page: 1,
-      page_size: pageSize,
-      sort: { field: sortField, direction: sortDirection },
-    }
-    const validationMessage = validateRange(request.start_time, request.end_time)
-    if (validationMessage) {
-      setPhase('error')
-      setError(new EventsQueryError(validationMessage, 'validation'))
-      return
-    }
-    setPage(1)
-    runQuery(request)
-  }, [startDate, startTime, endDate, endTime, filters, pageSize, sortField, sortDirection, runQuery])
+    runFromForm(filters)
+  }, [filters, runFromForm])
+
+  // Sets exactly one filter field (replacing any previous value in that
+  // same field), keeps every other populated filter and the current date
+  // range untouched, and runs immediately from page 1 -- used by the
+  // Suggested searches chips.
+  const applySuggestion = useCallback(
+    (field: keyof EventFilters, value: string) => {
+      const nextFilters = { ...filters, [field]: value }
+      setFilters(nextFilters)
+      runFromForm(nextFilters)
+    },
+    [filters, runFromForm],
+  )
+
+  // Clears every optional filter but keeps the current date range, then
+  // re-runs from page 1.
+  const clearFilters = useCallback(() => {
+    setFilters({})
+    runFromForm({})
+  }, [runFromForm])
 
   const reset = useCallback(() => {
     const range = getDefaultLondonRangeInputs()
@@ -288,5 +321,7 @@ export function useEventQuery(baseUrl: string): UseEventQueryResult {
     changePageSize,
     changeSort,
     refresh,
+    applySuggestion,
+    clearFilters,
   }
 }

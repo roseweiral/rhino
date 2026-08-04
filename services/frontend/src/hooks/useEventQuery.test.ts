@@ -311,4 +311,113 @@ describe('useEventQuery', () => {
     })
     await waitFor(() => expect(result.current.phase).toBe('ok'))
   })
+
+  describe('applySuggestion (Suggested searches)', () => {
+    it('sets exactly the given field, retains other populated filters, and runs', async () => {
+      const fetchMock = vi.fn().mockResolvedValue(queryResponse())
+      vi.stubGlobal('fetch', fetchMock)
+
+      const { result } = renderHook(() => useEventQuery('http://localhost:8084'))
+      await waitFor(() => expect(result.current.phase).toBe('ok'))
+
+      act(() => {
+        result.current.setFilter('server_host_name', 'db-server-018')
+      })
+      act(() => {
+        result.current.applySuggestion('db_user_name', 'salmon')
+      })
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+
+      const body = lastRequestBody(fetchMock)
+      expect(body.filters).toEqual({ server_host_name: 'db-server-018', db_user_name: 'salmon' })
+      expect(result.current.filters).toEqual({ server_host_name: 'db-server-018', db_user_name: 'salmon' })
+    })
+
+    it('replaces any previous value already in that same field', async () => {
+      const fetchMock = vi.fn().mockResolvedValue(queryResponse())
+      vi.stubGlobal('fetch', fetchMock)
+
+      const { result } = renderHook(() => useEventQuery('http://localhost:8084'))
+      await waitFor(() => expect(result.current.phase).toBe('ok'))
+
+      act(() => {
+        result.current.setFilter('db_user_name', 'app_sales')
+      })
+      act(() => {
+        result.current.applySuggestion('db_user_name', 'salmon')
+      })
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+
+      expect(lastRequestBody(fetchMock).filters).toEqual({ db_user_name: 'salmon' })
+    })
+
+    it('retains the current date range unchanged', async () => {
+      const fetchMock = vi.fn().mockResolvedValue(queryResponse())
+      vi.stubGlobal('fetch', fetchMock)
+
+      const { result } = renderHook(() => useEventQuery('http://localhost:8084'))
+      await waitFor(() => expect(result.current.phase).toBe('ok'))
+
+      act(() => {
+        result.current.setStartDate('2026-08-04')
+        result.current.setStartTime('10:00')
+        result.current.setEndDate('2026-08-04')
+        result.current.setEndTime('10:30')
+      })
+      act(() => {
+        result.current.applySuggestion('sql_verb', 'BIG BAD ACTION')
+      })
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+
+      const body = lastRequestBody(fetchMock)
+      expect(body.start_time).toBe('2026-08-04T09:00:00Z')
+      expect(body.end_time).toBe('2026-08-04T09:30:00Z')
+    })
+
+    it('resets pagination to page 1', async () => {
+      const fetchMock = vi.fn().mockResolvedValue(queryResponse({ total_pages: 5, total_matching_rows: 500 }))
+      vi.stubGlobal('fetch', fetchMock)
+
+      const { result } = renderHook(() => useEventQuery('http://localhost:8084'))
+      await waitFor(() => expect(result.current.phase).toBe('ok'))
+
+      act(() => result.current.goToPage(4))
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+      expect(result.current.page).toBe(4)
+
+      act(() => result.current.applySuggestion('db_user_name', 'salmon'))
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3))
+
+      expect(lastRequestBody(fetchMock).page).toBe(1)
+    })
+  })
+
+  describe('clearFilters', () => {
+    it('removes every optional filter but keeps the current date range', async () => {
+      const fetchMock = vi.fn().mockResolvedValue(queryResponse())
+      vi.stubGlobal('fetch', fetchMock)
+
+      const { result } = renderHook(() => useEventQuery('http://localhost:8084'))
+      await waitFor(() => expect(result.current.phase).toBe('ok'))
+
+      act(() => {
+        result.current.setFilter('db_user_name', 'salmon')
+        result.current.setFilter('server_host_name', 'server-beagle')
+        result.current.setStartDate('2026-08-04')
+        result.current.setStartTime('10:00')
+        result.current.setEndDate('2026-08-04')
+        result.current.setEndTime('10:30')
+      })
+      act(() => {
+        result.current.clearFilters()
+      })
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+
+      expect(result.current.filters).toEqual({})
+      const body = lastRequestBody(fetchMock)
+      expect(body.filters).toEqual({})
+      expect(body.start_time).toBe('2026-08-04T09:00:00Z')
+      expect(body.end_time).toBe('2026-08-04T09:30:00Z')
+    })
+  })
 })

@@ -136,4 +136,75 @@ describe('QueryPage', () => {
     await waitFor(() => expect(screen.getByRole('alert')).toBeInTheDocument())
     expect(screen.getByRole('alert')).toHaveTextContent(/unexpected server error|boom/i)
   })
+
+  it('shows the Suggested searches section', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(queryResponse()))
+    await renderQueryPage()
+    expect(screen.getByRole('heading', { level: 2, name: 'Suggested searches' })).toBeInTheDocument()
+  })
+
+  it('clicking a suggested-search chip populates the filter and re-runs the query from page 1', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(queryResponse({ rows: [makeRow({ db_user_name: 'salmon' })] }))
+    vi.stubGlobal('fetch', fetchMock)
+    await renderQueryPage()
+    await waitFor(() => expect(screen.getByText('db-server-018')).toBeInTheDocument())
+
+    const callsBefore = fetchMock.mock.calls.length
+    fireEvent.click(screen.getByRole('button', { name: 'salmon' }))
+
+    await waitFor(() => expect(fetchMock.mock.calls.length).toBe(callsBefore + 1))
+    const body = JSON.parse((fetchMock.mock.calls[fetchMock.mock.calls.length - 1][1] as RequestInit).body as string)
+    expect(body.filters).toEqual({ db_user_name: 'salmon' })
+    expect(body.page).toBe(1)
+    const form = within(screen.getByRole('form', { name: 'Event query filters' }))
+    expect((form.getByLabelText('Database user') as HTMLInputElement).value).toBe('salmon')
+  })
+
+  it('a suggested search combines with an existing populated filter using AND', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(queryResponse())
+    vi.stubGlobal('fetch', fetchMock)
+    await renderQueryPage()
+    await waitFor(() => expect(screen.getByText('db-server-018')).toBeInTheDocument())
+
+    const form = within(screen.getByRole('form', { name: 'Event query filters' }))
+    fireEvent.change(form.getByLabelText('Server host name'), { target: { value: 'server-beagle' } })
+    fireEvent.click(screen.getByRole('button', { name: 'salmon' }))
+
+    await waitFor(() => {
+      const body = JSON.parse(
+        (fetchMock.mock.calls[fetchMock.mock.calls.length - 1][1] as RequestInit).body as string,
+      )
+      expect(body.filters).toEqual({ server_host_name: 'server-beagle', db_user_name: 'salmon' })
+    })
+  })
+
+  it('Clear filters removes optional filters while keeping the date range, and re-runs', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(queryResponse())
+    vi.stubGlobal('fetch', fetchMock)
+    await renderQueryPage()
+    await waitFor(() => expect(screen.getByText('db-server-018')).toBeInTheDocument())
+
+    const form = within(screen.getByRole('form', { name: 'Event query filters' }))
+    fireEvent.click(screen.getByRole('button', { name: 'salmon' }))
+    await waitFor(() => expect((form.getByLabelText('Database user') as HTMLInputElement).value).toBe('salmon'))
+
+    const startDateValue = (form.getByLabelText('Start date') as HTMLInputElement).value
+    fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }))
+
+    await waitFor(() => expect((form.getByLabelText('Database user') as HTMLInputElement).value).toBe(''))
+    expect((form.getByLabelText('Start date') as HTMLInputElement).value).toBe(startDateValue)
+
+    const body = JSON.parse((fetchMock.mock.calls[fetchMock.mock.calls.length - 1][1] as RequestInit).body as string)
+    expect(body.filters).toEqual({})
+  })
+
+  it('suggested-search chips are keyboard accessible', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(queryResponse()))
+    await renderQueryPage()
+    await waitFor(() => expect(screen.getByText('db-server-018')).toBeInTheDocument())
+
+    const chip = screen.getByRole('button', { name: 'cod' })
+    chip.focus()
+    expect(chip).toHaveFocus()
+  })
 })
