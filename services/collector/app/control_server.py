@@ -38,6 +38,8 @@ def _serialize_statistics(stats):
             "file_count": stats.failed.file_count,
             "batch_count": stats.failed.batch_count,
         },
+        "total_files_seen": stats.total_files_seen,
+        "total_events_stored": stats.total_events_stored,
     }
 
 
@@ -93,12 +95,14 @@ def _make_handler(service_name, health_check_fn, running_event, repository, stat
             response_duration_ms = int((time.monotonic() - request_start) * 1000)
             logger.info(
                 "pipeline_statistics_returned awaiting_ingestion=%s collected=%s processing=%s processed=%s "
-                "failed=%s query_duration_ms=%s response_duration_ms=%s",
+                "failed=%s total_files_seen=%s total_events_stored=%s query_duration_ms=%s response_duration_ms=%s",
                 stats.awaiting_ingestion.file_count,
                 stats.collected.file_count,
                 stats.processing.file_count,
                 stats.processed.file_count,
                 stats.failed.file_count,
+                stats.total_files_seen,
+                stats.total_events_stored,
                 query_duration_ms,
                 response_duration_ms,
             )

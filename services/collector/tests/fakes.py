@@ -27,6 +27,10 @@ class FakeFileRepository:
         # parquet-processor's domain) -- tests set these directly instead.
         self._processing_stats = {"file_count": 0, "active_batch_count": 0, "known_row_count": 0}
         self._failed_batch_count = 0
+        # total_events_stored comes from parquet_batch_outputs, which this
+        # fake doesn't simulate either (same reasoning as processing_stats
+        # above) -- tests set it directly via set_total_events_stored().
+        self._total_events_stored = 0
         # Settable by tests to simulate a database failure. Checked inside
         # get_pipeline_statistics() itself (not by reassigning the bound
         # method) so it still takes effect even when a caller captured a
@@ -98,6 +102,9 @@ class FakeFileRepository:
     def set_failed_batch_count(self, count):
         self._failed_batch_count = count
 
+    def set_total_events_stored(self, count):
+        self._total_events_stored = count
+
     def get_pipeline_statistics(self) -> PipelineStatistics:
         if self.pipeline_statistics_error is not None:
             raise self.pipeline_statistics_error
@@ -132,6 +139,8 @@ class FakeFileRepository:
                 oldest_processed_at=oldest_processed_at,
             ),
             failed=FailedStageStats(file_count=len(failed), batch_count=self._failed_batch_count),
+            total_files_seen=len(self._rows),
+            total_events_stored=self._total_events_stored,
         )
 
     # -- health / service control --------------------------------------------------------

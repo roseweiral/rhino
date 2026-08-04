@@ -13,6 +13,8 @@ const SAMPLE_DATA: PipelineStatistics = {
   processing: { file_count: 46, active_batch_count: 2, known_row_count: 683_241 },
   processed: { file_count: 73, total_size_bytes: 1_932_735_283, oldest_processed_at: '2026-08-03T16:38:00Z' },
   failed: { file_count: 1, batch_count: 0 },
+  total_files_seen: 160,
+  total_events_stored: 4_820_193,
 }
 
 function makeStats(overrides: Partial<UsePipelineStatisticsResult> = {}): UsePipelineStatisticsResult {
@@ -55,6 +57,15 @@ describe('PipelineStatsSection', () => {
     expect(screen.getByText(/^Oldest: /)).toBeInTheDocument()
   })
 
+  it('shows the lifetime totals below the card grid', () => {
+    render(<PipelineStatsSection stats={makeStats({ phase: 'ok', data: SAMPLE_DATA })} />)
+
+    expect(screen.getByText('Total files processed')).toBeInTheDocument()
+    expect(screen.getByText('160')).toBeInTheDocument()
+    expect(screen.getByText('Total events stored')).toBeInTheDocument()
+    expect(screen.getByText('4,820,193')).toBeInTheDocument()
+  })
+
   it('shows zero counts distinctly for an empty (but healthy) pipeline', () => {
     const empty: PipelineStatistics = {
       generated_at: '2026-08-03T18:52:00Z',
@@ -63,6 +74,8 @@ describe('PipelineStatsSection', () => {
       processing: { file_count: 0, active_batch_count: 0, known_row_count: 0 },
       processed: { file_count: 0, total_size_bytes: 0, oldest_processed_at: null },
       failed: { file_count: 0, batch_count: 0 },
+      total_files_seen: 0,
+      total_events_stored: 0,
     }
     render(<PipelineStatsSection stats={makeStats({ phase: 'ok', data: empty })} />)
 

@@ -240,3 +240,45 @@ def test_snapshot_accounts_for_every_row_exactly_once():
     assert stats.collected.file_count == 2
     assert stats.processed.file_count == 0
     assert stats.failed.file_count == 0
+
+
+def test_total_files_seen_counts_every_row_regardless_of_current_status():
+    repo = FakeFileRepository()
+    _identify(repo, "events_awaiting.tgz")
+    _identify(repo, "events_collected.tgz")
+    repo.mark_collected("events_collected.tgz", csv_size_bytes=1, when=datetime.now(timezone.utc))
+    _identify(repo, "events_failed.tgz")
+    repo.mark_collection_failed("events_failed.tgz", failure_message="bad archive")
+    _identify(repo, "events_retention_deleted.tgz")
+    repo.mark_collected("events_retention_deleted.tgz", csv_size_bytes=1, when=datetime.now(timezone.utc))
+    repo.mark_parquet_completed("events_retention_deleted.tgz", when=datetime.now(timezone.utc))
+    repo.mark_deleted_from_processed("events_retention_deleted.tgz", when=datetime.now(timezone.utc))
+
+    stats = repo.get_pipeline_statistics()
+
+    # A lifetime total: every one of the four files identified above counts,
+    # including the failed one and the one that has since been
+    # retention-deleted -- this is deliberately not filtered by
+    # lifecycle_status the way the five stage buckets are.
+    assert stats.total_files_seen == 4
+
+
+def test_total_files_seen_is_zero_for_an_empty_pipeline():
+    repo = FakeFileRepository()
+    stats = repo.get_pipeline_statistics()
+    assert stats.total_files_seen == 0
+
+
+def test_total_events_stored_reflects_lifetime_parquet_row_count():
+    repo = FakeFileRepository()
+    repo.set_total_events_stored(1_234_567)
+
+    stats = repo.get_pipeline_statistics()
+
+    assert stats.total_events_stored == 1_234_567
+
+
+def test_total_events_stored_is_zero_when_nothing_has_been_written_yet():
+    repo = FakeFileRepository()
+    stats = repo.get_pipeline_statistics()
+    assert stats.total_events_stored == 0

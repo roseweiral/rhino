@@ -783,6 +783,23 @@ actually requires; wrapping several separate autocommitted statements in
 an explicit transaction would have been more code for the same guarantee.
 See `_PIPELINE_STATISTICS_QUERY` in `app/database.py` for the full query.
 
+### Two lifetime counters
+
+Alongside the five stage buckets above, the response also carries two
+numbers that are deliberately **not** filtered by current
+`lifecycle_status` and never shrink over the life of the deployment:
+
+| Field | Definition |
+|---|---|
+| `total_files_seen` | `COUNT(*) FROM ingested_files` — every source archive collector has ever identified, in *any* state, including ones that have since failed or been retention-deleted. This is "how many `.tgz` files has this system ever seen", not "how many are currently in some particular stage". |
+| `total_events_stored` | `COALESCE(SUM(row_count), 0) FROM parquet_batch_outputs` — every row ever committed to the Parquet dataset. `parquet_batch_outputs` rows are only ever written by parquet-processor *after* a batch's output has been validated and committed (see parquet-processor's Safe Output Workflow docs); a failed or rolled-back batch never reaches that point, so this can't overcount. Retention only ever deletes collector's own local `processed/` copies and the original `.tgz`, never the Parquet files themselves or their `parquet_batch_outputs` rows, so this can't undercount either — it is a true, permanent lifetime total. |
+
+Both are read from tables collector already had access to for other
+stages (`ingested_files` is collector's own table; `parquet_batch_outputs`
+is read the same way `processing`'s join already reads
+`parquet_batch_sources`/`parquet_batches` — all in the same one-statement
+snapshot as everything else above).
+
 ### API contract
 
 ```json
@@ -792,7 +809,9 @@ See `_PIPELINE_STATISTICS_QUERY` in `app/database.py` for the full query.
   "collected": {"file_count": 28, "total_size_bytes": 432852172},
   "processing": {"file_count": 46, "active_batch_count": 2, "known_row_count": 683241},
   "processed": {"file_count": 73, "total_size_bytes": 1932735283, "oldest_processed_at": "2026-08-03T16:38:00Z"},
-  "failed": {"file_count": 1, "batch_count": 0}
+  "failed": {"file_count": 1, "batch_count": 0},
+  "total_files_seen": 160,
+  "total_events_stored": 4820193
 }
 ```
 
@@ -809,7 +828,7 @@ Logged for every request (never including credentials):
 
 ```
 2026-08-03T18:52:00Z INFO pipeline_statistics_requested
-2026-08-03T18:52:00Z INFO pipeline_statistics_returned awaiting_ingestion=12 collected=28 processing=46 processed=73 failed=1 query_duration_ms=18 response_duration_ms=19
+2026-08-03T18:52:00Z INFO pipeline_statistics_returned awaiting_ingestion=12 collected=28 processing=46 processed=73 failed=1 total_files_seen=160 total_events_stored=4820193 query_duration_ms=18 response_duration_ms=19
 ```
 
 ### Inspecting source lifecycle state directly
@@ -1678,6 +1697,12 @@ returns as plain integers.
   **Failed** — in that order, matching the pipeline's actual flow, with
   Failed visually set apart (a distinct red-tinted card) since it's not a
   step every file passes through.
+- Underneath the five cards, two lifetime totals — **Total files
+  processed** (`total_files_seen`) and **Total events stored**
+  (`total_events_stored`) — rendered as a small `<dl>` strip, visually
+  distinct from the card grid since they're a different kind of number
+  (a running lifetime count, never filtered by current stage, and never
+  decreasing) rather than a live snapshot of one pipeline stage.
 - Polled independently of the health cards, every
   `VITE_PIPELINE_STATS_REFRESH_SECONDS` seconds (default `10`, see
   Configuration below) via `usePipelineStatistics`

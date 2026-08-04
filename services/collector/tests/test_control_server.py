@@ -162,6 +162,8 @@ def test_pipeline_statistics_returns_200_with_documented_contract(stats_server):
         "processing",
         "processed",
         "failed",
+        "total_files_seen",
+        "total_events_stored",
     }
     assert set(body["awaiting_ingestion"].keys()) == {"file_count", "total_size_bytes"}
     assert set(body["collected"].keys()) == {"file_count", "total_size_bytes"}
@@ -179,6 +181,8 @@ def test_pipeline_statistics_counts_and_sizes_are_integers(stats_server):
     assert isinstance(body["awaiting_ingestion"]["file_count"], int)
     assert isinstance(body["awaiting_ingestion"]["total_size_bytes"], int)
     assert isinstance(body["processing"]["known_row_count"], int)
+    assert isinstance(body["total_files_seen"], int)
+    assert isinstance(body["total_events_stored"], int)
 
 
 def test_pipeline_statistics_timestamps_are_utc_iso8601(stats_server):

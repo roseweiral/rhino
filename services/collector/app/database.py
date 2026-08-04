@@ -42,6 +42,21 @@ processing_agg AS (
 ),
 failed_batches AS (
     SELECT COUNT(*) AS batch_count FROM parquet_batches WHERE batch_status = 'failed'
+),
+total_files AS (
+    -- Lifetime count of every source archive collector has ever
+    -- identified, regardless of its current lifecycle_status.
+    SELECT COUNT(*) AS file_count FROM ingested_files
+),
+total_events AS (
+    -- Lifetime sum of rows committed to the Parquet dataset.
+    -- parquet_batch_outputs rows are only ever inserted after a batch's
+    -- output has been validated and committed (see
+    -- parquet-processor's batch_processor.py) -- a failed or rolled-back
+    -- batch never reaches record_output(), so this can't overcount, and
+    -- retention never deletes these rows or the Parquet files they
+    -- describe, so it can't undercount either.
+    SELECT COALESCE(SUM(row_count), 0) AS row_count FROM parquet_batch_outputs
 )
 SELECT
     COALESCE((SELECT SUM(file_count) FROM lifecycle_counts
@@ -62,7 +77,9 @@ SELECT
     (SELECT MIN(oldest_processed_at) FROM lifecycle_counts WHERE lifecycle_status = 'processed') AS processed_oldest_at,
     COALESCE((SELECT SUM(file_count) FROM lifecycle_counts
               WHERE lifecycle_status = 'failed'), 0) AS failed_file_count,
-    COALESCE((SELECT batch_count FROM failed_batches), 0) AS failed_batch_count
+    COALESCE((SELECT batch_count FROM failed_batches), 0) AS failed_batch_count,
+    (SELECT file_count FROM total_files) AS total_files_seen,
+    (SELECT row_count FROM total_events) AS total_events_stored
 """
 
 
@@ -242,6 +259,8 @@ class PostgresFileRepository:
                 file_count=int(row["failed_file_count"]),
                 batch_count=int(row["failed_batch_count"]),
             ),
+            total_files_seen=int(row["total_files_seen"]),
+            total_events_stored=int(row["total_events_stored"]),
         )
 
     # -- health / service control --------------------------------------------------------

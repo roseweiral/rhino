@@ -35,6 +35,8 @@ function statsResponse() {
       processing: { file_count: 0, active_batch_count: 0, known_row_count: 0 },
       processed: { file_count: 0, total_size_bytes: 0, oldest_processed_at: null },
       failed: { file_count: 0, batch_count: 0 },
+      total_files_seen: 0,
+      total_events_stored: 0,
     }),
     { status: 200 },
   )

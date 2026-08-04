@@ -82,6 +82,19 @@ export default function PipelineStatsSection({ stats }: PipelineStatsSectionProp
           </article>
         </div>
       )}
+
+      {data && (
+        <dl className="pipeline-stats__totals">
+          <div className="pipeline-stats__totals-item">
+            <dt>Total files processed</dt>
+            <dd>{formatCount(data.total_files_seen)}</dd>
+          </div>
+          <div className="pipeline-stats__totals-item">
+            <dt>Total events stored</dt>
+            <dd>{formatCount(data.total_events_stored)}</dd>
+          </div>
+        </dl>
+      )}
     </section>
   )
 }

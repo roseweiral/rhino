@@ -54,6 +54,15 @@ class PipelineStatistics:
     processing: ProcessingStageStats
     processed: ProcessedStageStats
     failed: FailedStageStats
+    # Lifetime counters -- unlike the five stage buckets above, these never
+    # shrink: total_files_seen counts every source archive collector has
+    # ever identified regardless of its current lifecycle_status (including
+    # ones now retention_deleted or failed), and total_events_stored sums
+    # every row ever committed to the Parquet dataset (retention never
+    # deletes Parquet output, only collector's own local copies, so this
+    # figure is unaffected by retention).
+    total_files_seen: int
+    total_events_stored: int
 
 
 @dataclass

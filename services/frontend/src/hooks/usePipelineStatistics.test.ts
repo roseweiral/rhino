@@ -10,6 +10,8 @@ function statsResponse(overrides: Partial<Record<string, unknown>> = {}) {
     processing: { file_count: 3, active_batch_count: 1, known_row_count: 300 },
     processed: { file_count: 4, total_size_bytes: 400, oldest_processed_at: null },
     failed: { file_count: 0, batch_count: 0 },
+    total_files_seen: 10,
+    total_events_stored: 1000,
     ...overrides,
   }
   return new Response(JSON.stringify(body), { status: 200 })

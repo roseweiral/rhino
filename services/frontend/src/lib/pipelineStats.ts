@@ -27,6 +27,10 @@ export interface PipelineStatistics {
   processing: ProcessingStats
   processed: ProcessedStats
   failed: FailedStats
+  // Lifetime counters -- unlike the five stage buckets above, these never
+  // shrink (see collector's README section on pipeline statistics).
+  total_files_seen: number
+  total_events_stored: number
 }
 
 export async function fetchPipelineStatistics(
