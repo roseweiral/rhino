@@ -97,4 +97,73 @@ describe('useService', () => {
 
     await waitFor(() => expect(result.current.actionPending).toBe(false))
   })
+
+  it('burst() posts to /burst and immediately re-polls', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ service: 'file-intake', status: 'ok', checks: {}, running: true }))
+      .mockResolvedValueOnce(jsonResponse({ requested: 100, succeeded: 100, failed: 0, duration_ms: 4200 }))
+      .mockResolvedValueOnce(jsonResponse({ service: 'file-intake', status: 'ok', checks: {}, running: true }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const { result } = renderHook(() => useService('http://localhost:8081', 15000))
+    await waitFor(() => expect(result.current.state.phase).toBe('ok'))
+
+    let burstResult
+    await act(async () => {
+      burstResult = await result.current.burst()
+    })
+
+    expect(fetchMock).toHaveBeenCalledWith('http://localhost:8081/burst', { method: 'POST' })
+    expect(burstResult).toEqual({ requested: 100, succeeded: 100, failed: 0, duration_ms: 4200 })
+    expect(fetchMock).toHaveBeenCalledTimes(3) // initial poll, burst, re-poll
+  })
+
+  it('burstPending is true only while the burst is in flight', async () => {
+    let resolveBurst: (value: Response) => void = () => {}
+    const burstPromise = new Promise<Response>((resolve) => {
+      resolveBurst = resolve
+    })
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ service: 'file-intake', status: 'ok', checks: {}, running: true }))
+      .mockReturnValueOnce(burstPromise)
+      .mockResolvedValueOnce(jsonResponse({ service: 'file-intake', status: 'ok', checks: {}, running: true }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const { result } = renderHook(() => useService('http://localhost:8081', 15000))
+    await waitFor(() => expect(result.current.state.phase).toBe('ok'))
+
+    let burstCall: Promise<unknown>
+    act(() => {
+      burstCall = result.current.burst()
+    })
+    await waitFor(() => expect(result.current.burstPending).toBe(true))
+    expect(result.current.actionPending).toBe(false) // start/stop unaffected by an in-flight burst
+
+    await act(async () => {
+      resolveBurst(jsonResponse({ requested: 100, succeeded: 100, failed: 0, duration_ms: 10 }))
+      await burstCall
+    })
+
+    expect(result.current.burstPending).toBe(false)
+  })
+
+  it('a 409 from the burst endpoint does not crash the hook', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ service: 'file-intake', status: 'ok', checks: {}, running: true }))
+      .mockResolvedValueOnce(jsonResponse({ error: 'a burst is already in progress' }, 409))
+      .mockResolvedValueOnce(jsonResponse({ service: 'file-intake', status: 'ok', checks: {}, running: true }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const { result } = renderHook(() => useService('http://localhost:8081', 15000))
+    await waitFor(() => expect(result.current.state.phase).toBe('ok'))
+
+    await act(async () => {
+      await result.current.burst()
+    })
+
+    expect(result.current.burstPending).toBe(false)
+  })
 })

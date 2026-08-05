@@ -88,4 +88,72 @@ describe('StatusCard', () => {
     expect(screen.getByRole('button', { name: 'Start' })).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Stop' })).toBeDisabled()
   })
+
+  it('does not show a burst button when onBurst is not provided', () => {
+    render(
+      <StatusCard
+        name="Collector"
+        controllable
+        state={{ phase: 'ok', data: { service: 'collector', status: 'ok', checks: {}, running: true } }}
+      />,
+    )
+    expect(screen.queryByRole('button', { name: /burst/i })).not.toBeInTheDocument()
+  })
+
+  it('shows the burst button with its label when onBurst is provided', () => {
+    render(
+      <StatusCard
+        name="File Intake"
+        controllable
+        state={{ phase: 'ok', data: { service: 'file-intake', status: 'ok', checks: {}, running: true } }}
+        burstLabel="Burst 100 files"
+        onBurst={vi.fn()}
+      />,
+    )
+    expect(screen.getByRole('button', { name: 'Burst 100 files' })).toBeInTheDocument()
+  })
+
+  it('calls onBurst when the burst button is clicked', () => {
+    const onBurst = vi.fn()
+    render(
+      <StatusCard
+        name="File Intake"
+        controllable
+        state={{ phase: 'ok', data: { service: 'file-intake', status: 'ok', checks: {}, running: true } }}
+        burstLabel="Burst 100 files"
+        onBurst={onBurst}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Burst 100 files' }))
+    expect(onBurst).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows "Injecting…" and disables the burst button while burstPending', () => {
+    render(
+      <StatusCard
+        name="File Intake"
+        controllable
+        state={{ phase: 'ok', data: { service: 'file-intake', status: 'ok', checks: {}, running: true } }}
+        burstLabel="Burst 100 files"
+        burstPending
+        onBurst={vi.fn()}
+      />,
+    )
+    const button = screen.getByRole('button', { name: 'Injecting…' })
+    expect(button).toBeDisabled()
+  })
+
+  it('burstPending does not disable Start/Stop', () => {
+    render(
+      <StatusCard
+        name="File Intake"
+        controllable
+        state={{ phase: 'ok', data: { service: 'file-intake', status: 'ok', checks: {}, running: false } }}
+        burstLabel="Burst 100 files"
+        burstPending
+        onBurst={vi.fn()}
+      />,
+    )
+    expect(screen.getByRole('button', { name: 'Start' })).toBeEnabled()
+  })
 })

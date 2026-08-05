@@ -7,6 +7,7 @@ interface ImportMetaEnv {
   readonly VITE_PARQUET_PROCESSOR_PORT?: string
   readonly VITE_DATA_STORE_PORT?: string
   readonly VITE_PIPELINE_STATS_REFRESH_SECONDS?: string
+  readonly VITE_BURST_FILE_COUNT?: string
 }
 
 interface ImportMeta {

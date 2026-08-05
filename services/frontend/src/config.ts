@@ -15,3 +15,8 @@ export const SERVICE_PORTS = {
 
 const pipelineStatsRefreshSeconds = envPort('VITE_PIPELINE_STATS_REFRESH_SECONDS', 10)
 export const PIPELINE_STATS_REFRESH_INTERVAL_MS = pipelineStatsRefreshSeconds * 1000
+
+// Display-only: the actual count enforced on every burst always comes
+// from the backend's own BURST_FILE_COUNT (this just labels the button
+// accurately, mirroring that same default).
+export const BURST_FILE_COUNT = envPort('VITE_BURST_FILE_COUNT', 100)

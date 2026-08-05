@@ -20,6 +20,8 @@ class Config:
     marker_min_fields_per_event: int
     marker_max_fields_per_event: int
 
+    burst_file_count: int
+
     control_port: int
 
     postgres_db: str
@@ -54,6 +56,7 @@ class Config:
             "marker_event_percentage": self.marker_event_percentage,
             "marker_min_fields_per_event": self.marker_min_fields_per_event,
             "marker_max_fields_per_event": self.marker_max_fields_per_event,
+            "burst_file_count": self.burst_file_count,
             "control_port": self.control_port,
             "postgres_db": self.postgres_db,
             "postgres_user": self.postgres_user,
@@ -84,6 +87,7 @@ def from_env(env=None) -> Config:
         marker_event_percentage=float(env.get("MARKER_EVENT_PERCENTAGE", 2)),
         marker_min_fields_per_event=int(env.get("MARKER_MIN_FIELDS_PER_EVENT", 1)),
         marker_max_fields_per_event=int(env.get("MARKER_MAX_FIELDS_PER_EVENT", 2)),
+        burst_file_count=int(env.get("BURST_FILE_COUNT", 100)),
         control_port=int(env.get("FILE_INTAKE_CONTROL_PORT", 8081)),
         postgres_db=env.get("POSTGRES_DB", "event_processor"),
         postgres_user=env.get("POSTGRES_USER", "event_processor"),

@@ -32,6 +32,7 @@ def make_config(tmp_path, **overrides):
         marker_event_percentage=0,
         marker_min_fields_per_event=1,
         marker_max_fields_per_event=2,
+        burst_file_count=100,
         control_port=8081,
         postgres_db="db",
         postgres_user="user",
@@ -187,3 +188,91 @@ def test_run_interval_creates_between_configured_bounds(tmp_path):
 
     stems = {name[: -len(".tgz")] for name in archive_files}
     assert len(stems) == len(archive_files)
+
+
+def test_run_burst_generates_the_requested_file_count(tmp_path):
+    cfg = make_config(tmp_path, min_rows_per_file=0, max_rows_per_file=5, burst_file_count=100)
+
+    result = generator.run_burst(cfg, file_count=7)
+
+    assert result == {"requested": 7, "succeeded": 7, "failed": 0, "duration_ms": result["duration_ms"]}
+    archive_files = os.listdir(cfg.archive_directory)
+    assert len(archive_files) == 7
+
+
+def test_run_burst_uses_configured_default_when_file_count_omitted(tmp_path):
+    cfg = make_config(tmp_path, min_rows_per_file=0, max_rows_per_file=1, burst_file_count=5)
+
+    result = generator.run_burst(cfg)
+
+    assert result["requested"] == 5
+    assert len(os.listdir(cfg.archive_directory)) == 5
+
+
+def test_run_burst_raises_when_a_burst_is_already_in_progress(tmp_path):
+    cfg = make_config(tmp_path)
+
+    assert generator._burst_lock.acquire(blocking=False) is True
+    try:
+        with pytest.raises(generator.BurstAlreadyInProgress):
+            generator.run_burst(cfg, file_count=1)
+    finally:
+        generator._burst_lock.release()
+
+    # And a burst can run normally again once the lock is released.
+    result = generator.run_burst(cfg, file_count=1)
+    assert result["requested"] == 1
+
+
+def test_run_burst_reports_failed_files_without_stopping(tmp_path, monkeypatch):
+    cfg = make_config(tmp_path, min_rows_per_file=0, max_rows_per_file=1)
+
+    call_count = {"n": 0}
+    real_validate = generator.validate_archive
+
+    def flaky_validate(path, member):
+        call_count["n"] += 1
+        if call_count["n"] % 2 == 0:
+            return False
+        return real_validate(path, member)
+
+    monkeypatch.setattr(generator, "validate_archive", flaky_validate)
+
+    result = generator.run_burst(cfg, file_count=4)
+
+    assert result["requested"] == 4
+    assert result["succeeded"] == 2
+    assert result["failed"] == 2
+    assert len(os.listdir(cfg.archive_directory)) == 2
+
+
+def test_run_burst_still_applies_marker_logic(tmp_path):
+    from app import fake_data as fake_data_module
+    from app import markers
+
+    cfg = make_config(
+        tmp_path,
+        min_rows_per_file=50,
+        max_rows_per_file=50,
+        marker_event_percentage=100,
+        marker_min_fields_per_event=1,
+        marker_max_fields_per_event=1,
+    )
+
+    result = generator.run_burst(cfg, file_count=2)
+    assert result["succeeded"] == 2
+
+    found_a_marker = False
+    for name in os.listdir(cfg.archive_directory):
+        tgz_path = os.path.join(cfg.archive_directory, name)
+        extract_dir = tmp_path / f"extract_{name}"
+        extract_dir.mkdir()
+        with tarfile.open(tgz_path, "r:gz") as tar:
+            tar.extractall(extract_dir, filter="data")
+        for csv_name in os.listdir(extract_dir):
+            for row in read_csv_rows(extract_dir / csv_name)[1:]:
+                record = dict(zip(fake_data_module.CSV_HEADER, row))
+                if record["db_user_name"] in markers.FISH_USERS:
+                    found_a_marker = True
+
+    assert found_a_marker

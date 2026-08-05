@@ -34,10 +34,16 @@ function statsResponse(overrides: Partial<Record<string, unknown>> = {}) {
   return new Response(JSON.stringify(body), { status: 200 })
 }
 
+function burstResponse(overrides: Partial<Record<string, unknown>> = {}) {
+  const body = { requested: 100, succeeded: 100, failed: 0, duration_ms: 4200, ...overrides }
+  return new Response(JSON.stringify(body), { status: 200 })
+}
+
 function installHealthyFetch() {
   const fetchMock = vi.fn((input: RequestInfo | URL, _init?: RequestInit) => {
     const url = String(input)
     if (url.includes(':8082/api/pipeline/statistics')) return Promise.resolve(statsResponse())
+    if (url.includes(':8081/burst')) return Promise.resolve(burstResponse())
     if (url.includes(':8081')) return Promise.resolve(healthResponse('file-intake', { running: true }))
     if (url.includes(':8082')) return Promise.resolve(healthResponse('collector', { running: true }))
     if (url.includes(':8083')) return Promise.resolve(healthResponse('parquet-processor', { running: true }))
@@ -236,5 +242,85 @@ describe('HomePage', () => {
       ).length
       expect(statsCallsAfter).toBeGreaterThan(statsCallsBefore)
     })
+  })
+
+  it('shows a burst button only on the File Intake card', async () => {
+    installHealthyFetch()
+    await renderHomePage()
+
+    const fileIntakeCard = screen.getByRole('heading', { level: 3, name: 'File Intake' }).closest('article')
+    expect(within(fileIntakeCard as HTMLElement).getByRole('button', { name: /burst/i })).toBeInTheDocument()
+
+    for (const name of ['Collector', 'Parquet Processor', 'Data Store', 'Database']) {
+      const card = screen.getByRole('heading', { level: 3, name }).closest('article')
+      expect(within(card as HTMLElement).queryByRole('button', { name: /burst/i })).not.toBeInTheDocument()
+    }
+  })
+
+  it('the burst button label reflects the configured file count', async () => {
+    installHealthyFetch()
+    await renderHomePage()
+    expect(screen.getByRole('button', { name: 'Burst 100 files' })).toBeInTheDocument()
+  })
+
+  it('clicking the burst button posts to /burst and refreshes pipeline statistics', async () => {
+    const fetchMock = installHealthyFetch()
+    await renderHomePage()
+    await waitFor(() => expect(screen.getAllByText('Healthy')).toHaveLength(5))
+
+    const statsCallsBefore = fetchMock.mock.calls.filter(([url]) =>
+      String(url).includes('/api/pipeline/statistics'),
+    ).length
+
+    fireEvent.click(screen.getByRole('button', { name: 'Burst 100 files' }))
+
+    await waitFor(() => {
+      expect(
+        fetchMock.mock.calls.some(([url, init]) => {
+          const initRecord = init as RequestInit | undefined
+          return String(url).includes(':8081/burst') && initRecord?.method === 'POST'
+        }),
+      ).toBe(true)
+    })
+
+    await waitFor(() => {
+      const statsCallsAfter = fetchMock.mock.calls.filter(([url]) =>
+        String(url).includes('/api/pipeline/statistics'),
+      ).length
+      expect(statsCallsAfter).toBeGreaterThan(statsCallsBefore)
+    })
+  })
+
+  it('the burst button shows "Injecting…" and disables while the request is in flight', async () => {
+    let resolveBurst: (value: Response) => void = () => {}
+    const burstPromise = new Promise<Response>((resolve) => {
+      resolveBurst = resolve
+    })
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes(':8082/api/pipeline/statistics')) return Promise.resolve(statsResponse())
+      if (url.includes(':8081/burst')) return burstPromise
+      if (url.includes(':8081')) return Promise.resolve(healthResponse('file-intake', { running: true }))
+      if (url.includes(':8082')) return Promise.resolve(healthResponse('collector', { running: true }))
+      if (url.includes(':8083')) return Promise.resolve(healthResponse('parquet-processor', { running: true }))
+      if (url.includes(':8084'))
+        return Promise.resolve(healthResponse('data-store', { checks: { process: true, working_writable: true } }))
+      return Promise.reject(new Error(`unexpected fetch: ${url}`))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    await renderHomePage()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Burst 100 files' }))
+
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Injecting…' })).toBeDisabled())
+
+    await act(async () => {
+      resolveBurst(burstResponse())
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Burst 100 files' })).toBeEnabled())
   })
 })

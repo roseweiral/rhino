@@ -10,6 +10,13 @@ export interface ControlResponse {
   running: boolean
 }
 
+export interface BurstResponse {
+  requested: number
+  succeeded: number
+  failed: number
+  duration_ms: number
+}
+
 /** Reuses whatever host the browser loaded this page from, so the dashboard
  * still works if it's opened via something other than "localhost". */
 export function buildServiceBaseUrl(port: number): string {
@@ -33,4 +40,20 @@ export async function postControl(baseUrl: string, action: 'start' | 'stop'): Pr
     throw new Error(`failed to ${action}: ${response.status}`)
   }
   return (await response.json()) as ControlResponse
+}
+
+/** Triggers an immediate one-shot batch of files, independent of whether
+ * the service's own worker loop is currently running. 409 means another
+ * burst is already in progress server-side -- surfaced to the caller as a
+ * distinct error so the UI can show something more specific than a
+ * generic failure if it wants to. */
+export async function postBurst(baseUrl: string): Promise<BurstResponse> {
+  const response = await fetch(`${baseUrl}/burst`, { method: 'POST' })
+  if (response.status === 409) {
+    throw new Error('burst already in progress')
+  }
+  if (!response.ok) {
+    throw new Error(`failed to burst: ${response.status}`)
+  }
+  return (await response.json()) as BurstResponse
 }

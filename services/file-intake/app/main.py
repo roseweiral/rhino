@@ -94,6 +94,7 @@ def main() -> None:
         health_check_fn=lambda: {"process": True, "database": repository.ping()},
         running_event=running_event,
         repository=repository,
+        burst_fn=lambda: generator.run_burst(cfg),
     )
 
     logger.info("File Intake Service ready. Starting generator loop.")

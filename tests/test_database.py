@@ -21,6 +21,7 @@ def make_config(**overrides):
         marker_event_percentage=0,
         marker_min_fields_per_event=1,
         marker_max_fields_per_event=2,
+        burst_file_count=100,
         control_port=8081,
         postgres_db="db",
         postgres_user="user",

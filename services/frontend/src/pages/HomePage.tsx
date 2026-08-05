@@ -2,7 +2,7 @@ import { Link } from 'react-router-dom'
 import Header from '../components/Header'
 import PipelineStatsSection from '../components/PipelineStatsSection'
 import StatusCard from '../components/StatusCard'
-import { HEALTH_POLL_INTERVAL_MS, PIPELINE_STATS_REFRESH_INTERVAL_MS, SERVICE_PORTS } from '../config'
+import { BURST_FILE_COUNT, HEALTH_POLL_INTERVAL_MS, PIPELINE_STATS_REFRESH_INTERVAL_MS, SERVICE_PORTS } from '../config'
 import { usePipelineStatistics } from '../hooks/usePipelineStatistics'
 import { useService } from '../hooks/useService'
 import { buildServiceBaseUrl } from '../lib/api'
@@ -31,9 +31,10 @@ export default function HomePage() {
     PIPELINE_STATS_REFRESH_INTERVAL_MS,
   )
 
-  async function withStatsRefresh(action: () => Promise<void>) {
-    await action()
+  async function withStatsRefresh<T>(action: () => Promise<T>): Promise<T> {
+    const result = await action()
     pipelineStats.refresh()
+    return result
   }
 
   return (
@@ -58,6 +59,9 @@ export default function HomePage() {
             actionPending={fileIntake.actionPending}
             onStart={() => withStatsRefresh(fileIntake.start)}
             onStop={() => withStatsRefresh(fileIntake.stop)}
+            burstLabel={`Burst ${BURST_FILE_COUNT} files`}
+            burstPending={fileIntake.burstPending}
+            onBurst={() => withStatsRefresh(fileIntake.burst)}
           />
           <StatusCard
             name="Collector"

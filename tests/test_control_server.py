@@ -6,6 +6,7 @@ import urllib.request
 import pytest
 
 from app import control_server
+from app.generator import BurstAlreadyInProgress
 
 
 class FakeControlRepository:
@@ -85,3 +86,67 @@ def test_post_stop_then_start_round_trips_state(running_server):
     _request("POST", f"{base_url}/start", expect_status=200)
     assert running_event.is_set() is True
     assert repository.get_desired_state("file-intake") == "running"
+
+
+def test_burst_endpoint_returns_404_when_not_configured(running_server):
+    base_url, _running_event, _repository = running_server
+    _request("POST", f"{base_url}/burst", expect_status=404)
+
+
+@pytest.fixture
+def burst_server():
+    repository = FakeControlRepository()
+    running_event = threading.Event()
+    # Deliberately starts stopped -- a burst must still work even though
+    # the automatic interval loop is disabled (see the module docstring's
+    # rationale in app/generator.py).
+    calls = {"count": 0}
+    burst_result = {"requested": 5, "succeeded": 5, "failed": 0, "duration_ms": 42}
+    burst_error = {"exception": None}
+
+    def burst_fn():
+        calls["count"] += 1
+        if burst_error["exception"] is not None:
+            raise burst_error["exception"]
+        return burst_result
+
+    server = control_server.start_server(
+        host="127.0.0.1",
+        port=0,
+        service_name="file-intake",
+        health_check_fn=lambda: {"process": True, "database": repository.ping()},
+        running_event=running_event,
+        repository=repository,
+        burst_fn=burst_fn,
+    )
+    base_url = f"http://127.0.0.1:{server.server_address[1]}"
+    yield base_url, running_event, calls, burst_error
+    server.shutdown()
+
+
+def test_burst_endpoint_returns_200_with_the_result_shape(burst_server):
+    base_url, _running_event, calls, _burst_error = burst_server
+    _status, body = _request("POST", f"{base_url}/burst", expect_status=200)
+    assert body == {"requested": 5, "succeeded": 5, "failed": 0, "duration_ms": 42}
+    assert calls["count"] == 1
+
+
+def test_burst_endpoint_works_even_when_the_worker_is_stopped(burst_server):
+    base_url, running_event, _calls, _burst_error = burst_server
+    assert running_event.is_set() is False  # fixture starts stopped
+    _request("POST", f"{base_url}/burst", expect_status=200)
+
+
+def test_burst_endpoint_returns_409_when_already_in_progress(burst_server):
+    base_url, _running_event, _calls, burst_error = burst_server
+    burst_error["exception"] = BurstAlreadyInProgress("a burst is already running")
+    _status, body = _request("POST", f"{base_url}/burst", expect_status=409)
+    assert "already" in body["error"]
+
+
+def test_burst_endpoint_returns_500_on_unexpected_error(burst_server):
+    base_url, _running_event, _calls, burst_error = burst_server
+    burst_error["exception"] = RuntimeError("disk full")
+    _status, body = _request("POST", f"{base_url}/burst", expect_status=500)
+    assert body["error"] == "burst failed"
+    assert "disk full" not in body["error"]  # no internal detail leaked to the client

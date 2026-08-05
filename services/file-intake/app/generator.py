@@ -3,6 +3,7 @@ import logging
 import os
 import random
 import tarfile
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -11,8 +12,19 @@ from app import markers
 
 logger = logging.getLogger("file-intake.generator")
 
+# Guards run_burst() so two overlapping bursts (e.g. a double click) never
+# run concurrently. Per-file filenames are already unique (see
+# fake_data.build_file_stem), so concurrent generation would actually be
+# *safe* -- this lock exists to keep one burst's reported count/duration
+# meaningful, not to prevent a filesystem race.
+_burst_lock = threading.Lock()
+
 
 class GenerationError(Exception):
+    pass
+
+
+class BurstAlreadyInProgress(Exception):
     pass
 
 
@@ -78,7 +90,11 @@ def _quarantine(path: str) -> None:
         logger.exception("failed_to_retain_failed_file path=%s", path)
 
 
-def process_single_file(config, index: int) -> None:
+def process_single_file(config, index: int) -> bool:
+    """Returns True if the file was generated, validated, and moved into
+    archive/ successfully; False if it failed and was quarantined. Never
+    raises -- a single bad file must never stop the caller (the interval
+    loop, or a burst) from continuing to the next one."""
     start = time.monotonic()
     stem = fake_data.build_file_stem()
     csv_filename = f"{stem}.csv"
@@ -124,10 +140,12 @@ def process_single_file(config, index: int) -> None:
             marker_fields["client_ip_markers"],
             marker_fields["sql_verb_markers"],
         )
+        return True
     except Exception:
         logger.exception("file_generation_failed filename=%s", csv_filename)
         _quarantine(tgz_path)
         _quarantine(csv_path)
+        return False
 
 
 def run_interval(config) -> None:
@@ -137,3 +155,50 @@ def run_interval(config) -> None:
     for index in range(1, file_count + 1):
         process_single_file(config, index)
     logger.info("generation_interval_completed files=%s", file_count)
+
+
+def run_burst(config, file_count: int = None) -> dict:
+    """Generates `file_count` (default config.burst_file_count) files
+    immediately -- the "100 files burst" manual on-demand action triggered
+    from the dashboard's File Intake card. Independent of the normal
+    interval loop and runs regardless of whether the worker is currently
+    started or stopped, since the whole point is deliberately injecting
+    data on demand rather than waiting for (or enabling) the regular
+    cadence.
+
+    Raises BurstAlreadyInProgress instead of running if another burst is
+    already in flight -- see _burst_lock above for why that's a UX
+    safeguard rather than a correctness requirement.
+    """
+    if not _burst_lock.acquire(blocking=False):
+        raise BurstAlreadyInProgress("a burst is already running")
+
+    try:
+        count = config.burst_file_count if file_count is None else file_count
+        start = time.monotonic()
+        logger.info("burst_started file_count=%s", count)
+
+        succeeded = 0
+        failed = 0
+        for index in range(1, count + 1):
+            if process_single_file(config, index):
+                succeeded += 1
+            else:
+                failed += 1
+
+        duration_ms = int((time.monotonic() - start) * 1000)
+        logger.info(
+            "burst_completed requested=%s succeeded=%s failed=%s duration_ms=%s",
+            count,
+            succeeded,
+            failed,
+            duration_ms,
+        )
+        return {
+            "requested": count,
+            "succeeded": succeeded,
+            "failed": failed,
+            "duration_ms": duration_ms,
+        }
+    finally:
+        _burst_lock.release()

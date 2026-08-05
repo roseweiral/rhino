@@ -163,6 +163,14 @@ body {
   outline-offset: 2px;
 }
 
+.status-card__actions--burst {
+  margin-top: 0.5rem;
+}
+
+.status-card__actions--burst button {
+  width: 100%;
+}
+
 .pipeline-stats {
   margin-top: 3rem;
 }
